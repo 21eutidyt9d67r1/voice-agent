@@ -645,5 +645,251 @@ class ConnectionTests(unittest.TestCase):
                 self.assertNotIn("must-not-expand", output.getvalue())
 
 
+class OutboundTests(unittest.TestCase):
+    resource_id = ConnectionTests.resource_id
+    path = resource_id + "/connections/outbound"
+
+    def setUp(self):
+        environment = patch.dict(sample.os.environ, {}, clear=True)
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def args(self, *values):
+        return sample.build_parser().parse_args(values)
+
+    def outbound_conn_args(self, *values):
+        return self.args(
+            "connection", "--direction", "outbound",
+            "--project-resource-id", self.resource_id, "--connection", "outbound", *values,
+        )
+
+    def existing_outbound(self, target="sbc.example.com:5061", auth_type="ip_acl", **properties):
+        return response({"properties": {
+            "category": "SipOutbound", "target": target, "authType": "CustomKeys",
+            "metadata": {"sip_auth_type": auth_type},
+            "credentials": {"keys": {"source_cidrs": "secret-cidr-value"}}, **properties,
+        }})
+
+    def test_create_with_greeting_sets_template_greeting_and_opening_instructions(self):
+        result = sample.execute(self.args(
+            "create", "--agent-name", "demo", "--live-model", "live", "--responses-model", "responses",
+            "--greeting", "Hello from Contoso.", "--dry-run",
+        ), None)
+        definition = result["body"]["definition"]
+        self.assertEqual(definition["greeting"], {"type": "template", "text": "Hello from Contoso."})
+        self.assertNotIn("Wait for the caller to speak first.", definition["instructions"])
+        self.assertIn(sample.OUTBOUND_INSTRUCTIONS_OPENING, definition["instructions"])
+        with self.assertRaises(ValueError):
+            sample.voice_definition("live", "marin", "responses", greeting="   ")
+        no_tools = sample.execute(self.args(
+            "create", "--agent-name", "demo", "--live-model", "live", "--responses-model", "responses",
+            "--greeting", "Hi", "--no-system-tools", "--dry-run",
+        ), None)["body"]["definition"]
+        self.assertNotIn("tools", no_tools)
+        self.assertEqual(no_tools["greeting"], {"type": "template", "text": "Hi"})
+        with self.assertRaises(ValueError):
+            sample.voice_definition("live", "marin", "responses", transfer_targets=[{"name": "a"}], include_system_tools=False)
+
+    def test_existing_outbound_connection_is_reused_and_ignores_inbound_digest_env(self):
+        send = Mock(return_value=self.existing_outbound())
+        with patch.dict(sample.os.environ, {
+            "SIP_AUTH_TYPE": "digest", "SIP_CONNECTION_NAME": "inbound",
+            "SIP_OUTBOUND_TARGET": "", "SIP_OUTBOUND_CODECS": "",
+        }):
+            result = sample.execute(self.outbound_conn_args(), send)
+        self.assertEqual(result, {
+            "connection_name": "outbound", "resource_id": self.path, "category": "SipOutbound",
+            "target": "sbc.example.com:5061", "status": "existing", "auth_type": "ip_acl",
+        })
+        send.assert_called_once_with("GET", self.path, allow_not_found=True)
+        self.assertNotIn("secret", json.dumps(result))
+
+    def test_missing_outbound_connection_is_created_with_ip_acl_and_optional_codecs(self):
+        send = Mock(side_effect=[response(status=404), response(status=201), self.existing_outbound()])
+        result = sample.execute(self.outbound_conn_args(
+            "--target", "sbc.example.com:5061", "--codecs", "G722, pcmu, OPUS",
+        ), send)
+        self.assertEqual(result["status"], "created")
+        self.assertEqual(result["category"], "SipOutbound")
+        self.assertEqual(send.call_args_list[1].kwargs["json"], {"properties": {
+            "category": "SipOutbound", "target": "sbc.example.com:5061", "authType": "CustomKeys",
+            "metadata": {"sip_auth_type": "ip_acl", "enabled_codecs": "g722,pcmu,opus"},
+            "credentials": {"keys": {"source_cidrs": ""}},
+        }})
+
+    def test_outbound_connection_rejects_digest_and_wrong_existing_properties(self):
+        send = Mock(side_effect=AssertionError("No HTTP before outbound auth validation"))
+        for extra in (["--auth-type", "digest"], ["--auth-type", "digest", "--dry-run"]):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                sample.execute(self.outbound_conn_args("--target", "sbc.example.com:5061", *extra), send)
+        for properties in (
+            {"category": "SipInbound"}, {"authType": "ApiKey"},
+            {"metadata": {"sip_auth_type": "digest"}}, {"target": "other.example.com:5061"},
+        ):
+            with self.subTest(properties=properties):
+                mock_send = Mock(return_value=self.existing_outbound(**properties))
+                with self.assertRaises(ValueError):
+                    sample.execute(self.outbound_conn_args("--target", "sbc.example.com:5061"), mock_send)
+                mock_send.assert_called_once_with("GET", self.path, allow_not_found=True)
+
+    def test_inbound_connection_rejects_outbound_only_flags(self):
+        send = Mock(side_effect=AssertionError("No HTTP"))
+        for flag, value in (("--target", "sbc.example.com:5061"), ("--codecs", "g722")):
+            with self.subTest(flag=flag), self.assertRaises(ValueError):
+                sample.execute(self.args(
+                    "connection", "--project-resource-id", self.resource_id,
+                    "--connection", "inbound", flag, value,
+                ), send)
+
+    def test_outbound_target_codecs_and_cidrs_validation(self):
+        for valid in ("sbc.example.com", "sbc.example.com:5061", "sbc.example.com."):
+            self.assertEqual(sample.sip_outbound_target(valid), valid)
+        for invalid in (
+            "", " ", "sips:sbc.example.com:5061", "sip:sbc.example.com", "https://sbc.example.com",
+            "192.0.2.1", "192.0.2.1:5061", "127.1", "[2001:db8::1]:5061", "2001:db8::1",
+            "sbc.example.com:0", "sbc.example.com:65536", "sbc.example.com:05061",
+            "sbc.example.com/path", "user@sbc.example.com", "sbc.example.com;transport=tls",
+            "sbc .example.com", "-bad.example.com", "sbc..example.com",
+        ):
+            with self.subTest(target=invalid), self.assertRaises(ValueError):
+                sample.sip_outbound_target(invalid)
+        for bad_codecs in ("", " ", "g722,", "g722,g722", "unknown"):
+            with self.subTest(codecs=bad_codecs), self.assertRaises(ValueError):
+                sample.sip_outbound_codecs(bad_codecs)
+        for bad_cidrs in (" ", "203.0.113.10/32,", "fe80::1%1/64", "::ffff:127.0.0.1/128", "secret-bad-cidr"):
+            with self.subTest(cidrs=bad_cidrs), patch.dict(
+                sample.os.environ, {"SIP_OUTBOUND_SOURCE_CIDRS": bad_cidrs},
+            ):
+                send = Mock(return_value=response(status=404))
+                with self.assertRaises(ValueError) as raised:
+                    sample.execute(self.outbound_conn_args("--target", "sbc.example.com:5061"), send)
+                send.assert_called_once_with("GET", self.path, allow_not_found=True)
+                self.assertNotIn("secret-bad-cidr", str(raised.exception))
+
+    def test_outbound_connection_dry_run_is_offline_and_never_leaks_cidrs(self):
+        argv = ["sip_voice_agent.py", "connection", "--direction", "outbound",
+                "--project-resource-id", self.resource_id, "--connection", "outbound", "--dry-run"]
+        with patch.dict(sample.os.environ, {"SIP_OUTBOUND_SOURCE_CIDRS": "secret-cidr"}), patch.dict(
+            sample.sys.modules, {"requests": None, "azure.identity": None, "dotenv": None},
+        ), patch.object(sample.sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as output:
+            sample.main()
+        preview = json.loads(output.getvalue())
+        self.assertEqual(preview["if_missing"]["body"]["properties"]["category"], "SipOutbound")
+        self.assertEqual(preview["if_missing"]["body"]["properties"]["metadata"]["enabled_codecs"], "pcmu,pcma")
+        self.assertNotIn("secret-cidr", output.getvalue())
+
+    def test_call_places_outbound_job_with_idempotency_key_and_no_retries(self):
+        job = {"id": "job-1", "status": "queued"}
+        send = Mock(return_value=response(job, status=202, headers={
+            "ETag": 'W/"0"', "Location": "https://example/jobs/job-1", "Retry-After": "2",
+        }))
+        args = self.args(
+            "call", "--agent-name", "a/b", "--connection", "sip-out",
+            "--from", "+14255550100", "--to", "+14255550123",
+            "--purpose", "reminder", "--structured-inputs", '{"customer_name":"Alex"}',
+            "--idempotency-key", "key-123",
+        )
+        result = sample.execute(args, send)
+        self.assertEqual(result, {
+            "call_job": job, "etag": 'W/"0"', "location": "https://example/jobs/job-1",
+            "retry_after": "2", "idempotency_key": "key-123",
+        })
+        send.assert_called_once_with(
+            "POST", "/agents/a%2Fb/telephony/call_jobs",
+            json={
+                "connection_name": "sip-out",
+                "source": {"type": "phone_number", "value": "+14255550100"},
+                "destination": {"type": "phone_number", "value": "+14255550123"},
+                "purpose": "reminder",
+                "structured_inputs": {"customer_name": "Alex"},
+            },
+            headers={"Idempotency-Key": "key-123"},
+        )
+        timeout_send = Mock(side_effect=TimeoutError("Outcome unknown"))
+        with self.assertRaises(TimeoutError):
+            sample.execute(args, timeout_send)
+        timeout_send.assert_called_once()
+
+    def test_call_dry_run_uses_env_defaults_without_network_or_optional_deps(self):
+        argv = ["sip_voice_agent.py", "call", "--agent-name", "demo", "--to", "+14255550123", "--dry-run"]
+        env = {"SIP_OUTBOUND_CONNECTION_NAME": "sip-out", "SIP_OUTBOUND_SOURCE_NUMBER": "+14255550100"}
+        with patch.dict(sample.os.environ, env, clear=True), patch.dict(
+            sample.sys.modules, {"requests": None, "azure.identity": None, "dotenv": None},
+        ), patch.object(sample.sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()) as output:
+            sample.main()
+        preview = json.loads(output.getvalue())
+        self.assertEqual(preview["method"], "POST")
+        self.assertEqual(preview["path"], "/agents/demo/telephony/call_jobs")
+        self.assertEqual(preview["body"]["connection_name"], "sip-out")
+        self.assertTrue(preview["headers"]["Idempotency-Key"])
+
+    def test_call_validation_rejects_bad_inputs_before_http(self):
+        cases = [
+            (["--connection", "sip-out", "--from", "+1４２５５５５０１００", "--to", "+14255550123"],),
+            (["--connection", "sip-out", "--from", "+14255550100", "--to", "+1٤٢٥٥٥٥٠١٠٠"],),
+            (["--connection", "sip-out", "--from", "4255550100", "--to", "+14255550123"],),
+            (["--from", "+14255550100", "--to", "+14255550123"],),
+            (["--connection", "sip-out", "--from", "+14255550100", "--to", "+14255550123", "--purpose", " "],),
+            (["--connection", "sip-out", "--from", "+14255550100", "--to", "+14255550123", "--structured-inputs", "[]"],),
+            (["--connection", "sip-out", "--from", "+14255550100", "--to", "+14255550123", "--structured-inputs", "{"],),
+            (["--connection", "sip-out", "--from", "+14255550100", "--to", "+14255550123", "--idempotency-key", "a\nb"],),
+            (["--connection", "sip-out", "--from", "+14255550100", "--to", "+14255550123", "--idempotency-key", "x" * 257],),
+        ]
+        for (extra,) in cases:
+            with self.subTest(extra=extra):
+                send = Mock(side_effect=AssertionError("No HTTP"))
+                with self.assertRaises(ValueError):
+                    sample.execute(self.args("call", "--agent-name", "demo", *extra), send)
+
+    def test_call_jobs_and_cancel_call_routes_etags_and_confirmation(self):
+        page = {"data": [{"id": "job-1"}], "has_more": False}
+        send = Mock(return_value=response(page))
+        self.assertEqual(sample.execute(self.args("call-jobs", "--agent-name", "demo", "--status", "queued"), send), page)
+        send.assert_called_once_with("GET", "/agents/demo/telephony/call_jobs", params={"limit": 20, "status": "queued"})
+        send = Mock(return_value=response({"id": "job?1"}, headers={"ETag": 'W/"2"'}))
+        self.assertEqual(
+            sample.execute(self.args("call-jobs", "--agent-name", "a/b", "--job-id", "job?1"), send),
+            {"call_job": {"id": "job?1"}, "etag": 'W/"2"'},
+        )
+        send.assert_called_once_with("GET", "/agents/a%2Fb/telephony/call_jobs/job%3F1")
+        with self.assertRaises(ValueError):
+            sample.execute(self.args("call-jobs", "--agent-name", "demo", "--job-id", "job-1", "--status", "queued"), Mock())
+
+        preview = sample.execute(self.args("cancel-call", "--agent-name", "demo", "--job-id", "job-1", "--dry-run"), Mock())
+        self.assertEqual(preview["then"]["path"], "/agents/demo/telephony/call_jobs/job-1:cancel")
+        no_confirm = Mock()
+        with self.assertRaises(ValueError):
+            sample.execute(self.args("cancel-call", "--agent-name", "demo", "--job-id", "job-1"), no_confirm)
+        no_confirm.assert_not_called()
+        for bad_etag in (None, " ", "*"):
+            with self.subTest(etag=bad_etag):
+                etag_send = Mock(return_value=response({"id": "job-1"}, headers={"ETag": bad_etag}))
+                with self.assertRaises(RuntimeError):
+                    sample.execute(self.args("cancel-call", "--agent-name", "demo", "--job-id", "job-1", "--yes"), etag_send)
+                self.assertEqual(etag_send.call_count, 1)
+        cancel_send = Mock(side_effect=[
+            response({"id": "job-1"}, headers={"ETag": 'W/"0"'}),
+            response({"id": "job-1", "status": "cancelling"}, status=202, headers={"ETag": 'W/"1"', "Retry-After": "2"}),
+        ])
+        cancelled = sample.execute(self.args("cancel-call", "--agent-name", "a/b", "--job-id", "j?1", "--yes"), cancel_send)
+        self.assertEqual(cancelled, {"call_job": {"id": "job-1", "status": "cancelling"}, "etag": 'W/"1"', "retry_after": "2"})
+        self.assertEqual(cancel_send.call_args_list[1].args, ("POST", "/agents/a%2Fb/telephony/call_jobs/j%3F1:cancel"))
+        self.assertEqual(cancel_send.call_args_list[1].kwargs, {"headers": {"If-Match": 'W/"0"'}})
+
+    def test_main_invalid_outbound_connection_fails_before_authentication(self):
+        factory = Mock(side_effect=AssertionError("Must not authenticate"))
+        modules = {"azure.identity": SimpleNamespace(DefaultAzureCredential=factory)}
+        for extra in (["--auth-type", "digest"], ["--target", "sips:sbc.example.com"]):
+            argv = [
+                "sip_voice_agent.py", "connection", "--direction", "outbound",
+                "--project-resource-id", self.resource_id, "--connection", "outbound", *extra,
+            ]
+            with self.subTest(extra=extra), patch.dict(sample.sys.modules, modules), patch.object(
+                sample.sys, "argv", argv,
+            ), self.assertRaises(ValueError):
+                sample.main()
+        factory.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

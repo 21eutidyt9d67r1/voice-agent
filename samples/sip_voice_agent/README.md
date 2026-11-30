@@ -1,10 +1,12 @@
 # SIP Voice Agent with GPT Live
 
-This Python sample demonstrates inbound SIP calls to a native GPT Live Voice
-Agent. It creates an Agent, creates or reuses a `SipInbound` project connection,
-binds it, retrieves the SIP address, configures transfer targets, reads call records,
-and removes the binding after testing. It enables spoken call ending and optionally
-voice-requested transfer, with explicit commands for operator transfer and hangup.
+This Python sample demonstrates **inbound and outbound SIP calls** with the same
+native GPT Live Voice Agent. It creates an Agent, creates or reuses same-project
+`SipInbound` and `SipOutbound` connections, binds inbound SIP routing, places and
+manages outbound SIP call jobs, configures transfer targets, reads call records,
+and removes test bindings after testing. It enables spoken call ending and
+optionally voice-requested transfer, with explicit commands for operator transfer
+and hangup.
 
 The sample uses **direct model Responses delegation**: GPT Live delegates to a
 Responses model deployment, not to another Foundry Agent. SIP signaling and media
@@ -26,25 +28,36 @@ readiness, and delegation to the Responses model.
 ## Prerequisites
 
 - Python 3.10+, Azure CLI sign-in (`az login`), and permission to create Agents
-  and manage bindings in the specified project.
-- A target region/deployment with SIP ingress, GPT Live, and Live telephony enabled.
-  Verify runtime availability and SIP/RTP connectivity separately from resource creation.
+  and manage telephony bindings or outbound call jobs in the specified project.
+- A target region/deployment with GPT Live, Live telephony, and SIP enabled for
+  your direction(s). Check current regional availability in
+  [Connect a voice agent to telephony via SIP](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/voice-agent-telephony-channels-sip)
+  (inbound and outbound SIP have different regional rollouts).
 - The service must include shared Live/Realtime system-tool
   execution support. Older versions can reject `tools` or return an
-  unsupported function result. Updating the sample does not deploy that support.
+  unsupported function result (pass `--no-system-tools` to `create` on regions
+  that do not yet accept `definition.tools` for Live agents). Updating the sample
+  does not deploy that support.
 - A GPT Live deployment and a Responses model deployment available to the project.
-- A **same-project `SipInbound` Connection**, not `SipOutbound`, ACS, or Twilio.
-  Reuse one, or create it with the `connection` command below. That command needs
-  ARM connection read permission and, for creation, write permission on the project;
-  these are separate from Agent/binding data-plane permissions.
-- A SIP client/PBX supporting the ingress TLS and negotiated media requirements,
-  with working bidirectional media routing.
+- Direction-specific same-project SIP Connections (not ACS or Twilio):
+  - **Inbound calls** require a `SipInbound` connection referenced by a SIP
+    telephony binding (`bind`).
+  - **Outbound calls** require a separate `SipOutbound` connection referenced by
+    an outbound call job (`call`). An inbound binding is **not** required for
+    outbound-only calling, and bindings do not accept `SipOutbound`.
+  - Reuse existing connections, or create them with the `connection` command below.
+    That command needs ARM connection read permission and, for creation, write
+    permission on the project; these are separate from data-plane permissions.
+- A SIP client/PBX/SBC supporting SIP over TLS and working bidirectional media
+  routing (for outbound calls, the trunk/SBC must also support non-ICE SDES-SRTP).
 
 ### SIP Connection configuration
 
 The `connection` command below prepares the connection through ARM. An existing
-connection can also be used directly with `bind`, without ARM setup permissions.
-For digest authentication, the connection properties are:
+connection can also be used directly with `bind` (for `SipInbound`) or `call`
+(for `SipOutbound`), without ARM setup permissions.
+
+**Inbound (`SipInbound`)** supports digest or source IP ACL authentication:
 
 ```json
 {
@@ -64,12 +77,38 @@ For an IP-ACL connection use `metadata.sip_auth_type=ip_acl` and
 `credentials.keys.source_cidrs` containing your actual signaling egress CIDRs.
 An empty allowlist permits all source IPs; use specific egress CIDRs for testing.
 Store credentials and source CIDRs in the Connection, not in the Agent definition
-or public binding request. The optional binding field `allowed_calling_numbers`
+or public binding/call-job request. The optional binding field `allowed_calling_numbers`
 filters caller identity; it does not replace SIP authentication.
 
+**Outbound (`SipOutbound`)** supports **IP ACL authentication only** (digest
+authentication is not supported for outbound). Set `target` to your trunk or SBC
+`<dns-host>[:<port>]` (no `sip:`/`sips:` scheme or IP literal), and optionally
+set `metadata.enabled_codecs` (this sample defaults to `pcmu,pcma`, which
+current SIP Media Gateway outbound audio supports; omitting `enabled_codecs`
+falls back to `g722,pcmu,pcma` on the service and fails if the gateway does
+not support `g722`):
+
+```json
+{
+  "properties": {
+    "category": "SipOutbound",
+    "target": "sbc.example.com:5061",
+    "authType": "CustomKeys",
+    "metadata": {
+      "sip_auth_type": "ip_acl",
+      "enabled_codecs": "pcmu,pcma"
+    },
+    "credentials": {
+      "keys": { "source_cidrs": "" }
+    }
+  }
+}
+```
+
 The [connection preparation steps](#3-prepare-the-sip-connection) below describe
-creation and verification. The [binding steps](#4-bind-and-obtain-the-sip-uri)
-show how to obtain the service-generated SIP address.
+creating and verifying both `SipInbound` and `SipOutbound` connections. Use
+[step 4](#4-bind-and-obtain-the-sip-uri) for inbound routing and
+[step 7](#7-place-outbound-sip-calls) for outbound calls.
 
 ## 1. Prepare
 
@@ -96,6 +135,15 @@ Use a new Agent name for this sample. No existing Agent definition or model depl
 ```powershell
 .venv/Scripts/python sip_voice_agent.py create --agent-name sip-live-demo --dry-run
 .venv/Scripts/python sip_voice_agent.py create --agent-name sip-live-demo
+```
+
+For **outbound calls** (or an agent that handles both inbound and outbound), pass
+`--greeting` so the agent speaks an opening greeting instead of waiting for the
+other party to speak first:
+
+```powershell
+.venv/Scripts/python sip_voice_agent.py create --agent-name sip-live-demo --greeting "Hello, this is Contoso calling with a quick update." --dry-run
+.venv/Scripts/python sip_voice_agent.py create --agent-name sip-live-demo --greeting "Hello, this is Contoso calling with a quick update."
 ```
 
 The frontend handles natural speech, greetings, and interruptions; substantive
@@ -145,10 +193,12 @@ python sip_voice_agent.py create --agent-name sip-live-demo --live-model gpt-liv
 
 ## 3. Prepare the SIP Connection
 
-Skip this step if you already have a same-project `SipInbound` Connection and
-know its name. Otherwise, use a dedicated connection name in `SIP_CONNECTION_NAME`.
-The setup command is separate from `bind`: it does not create an Agent, a binding,
-or a phone call, and does not change the account or project.
+Skip this step if you already have the needed same-project `SipInbound` or
+`SipOutbound` Connection and know its name. Otherwise, use dedicated connection
+names in `SIP_CONNECTION_NAME` (inbound) and `SIP_OUTBOUND_CONNECTION_NAME`
+(outbound). The setup command is separate from `bind` and `call`: it does not
+create an Agent, a binding, or a phone call, and does not change the account or
+project.
 
 ### Identify the project
 
@@ -175,6 +225,8 @@ Agent and binding commands continue to use the Foundry endpoint and token.
 
 ### Choose authentication and run setup
 
+#### Inbound (`SipInbound`, default)
+
 For **digest**, fill `SIP_USERNAME` and `SIP_PASSWORD` in your local, git-ignored
 `.env` using a dedicated username and a strong password. Use the same values in
 the SIP client/PBX credential store. Do not put credentials in command-line
@@ -195,14 +247,32 @@ non-empty list when creating an IP ACL connection.
 .venv/Scripts/python sip_voice_agent.py connection
 ```
 
+#### Outbound (`SipOutbound`)
+
+`SipOutbound` uses **IP ACL only** (digest is rejected). Set
+`SIP_OUTBOUND_CONNECTION_NAME` and `SIP_OUTBOUND_TARGET` (`<dns-host>[:<port>]`)
+in `.env` (or pass `--connection` and `--target`). Leave
+`SIP_OUTBOUND_SOURCE_CIDRS` unset/empty to allow any source IP, or set explicit
+CIDRs. This sample defaults `metadata.enabled_codecs` to `pcmu,pcma` (supported
+by current SIP Media Gateway outbound audio); set `SIP_OUTBOUND_CODECS` or
+`--codecs` to customize:
+
+```powershell
+.venv/Scripts/python sip_voice_agent.py connection --direction outbound --dry-run
+.venv/Scripts/python sip_voice_agent.py connection --direction outbound
+```
+
 Use `--project-resource-id`, `--connection`, or `--auth-type` to override those
-non-secret settings. `--dry-run` prints the conditional GET/PUT plan with credential
-placeholders; it performs no authentication or network calls and prints no secrets.
+non-secret settings (plus `--direction`, `--target`, and `--codecs` for outbound).
+`--dry-run` prints the conditional GET/PUT plan with credential placeholders; it
+performs no authentication or network calls and prints no secrets.
 
 The command first GETs the named project connection. If it exists, the command
-checks `SipInbound`, `CustomKeys`, and the authentication mode, then reports
+checks the expected category (`SipInbound` or `SipOutbound`), `CustomKeys`, and
+the authentication mode (plus `target` when supplied for outbound), then reports
 `status: existing` without a PUT or reading credential values from the environment.
-If `SIP_AUTH_TYPE` / `--auth-type` is explicitly set, it must match the existing mode.
+For inbound, if `SIP_AUTH_TYPE` / `--auth-type` is explicitly set, it must match
+the existing mode.
 Only a **404** triggers creation using your supplied configuration, followed by a
 GET to verify the result before reporting `status: created`. Missing credentials,
 wrong connection types, authorization failures, and other HTTP errors stop setup.
@@ -227,6 +297,8 @@ Keep `SIP_CONNECTION_NAME` set to that name for the next step. Creating the
 Connection alone does not establish SIP routing or prove a working call.
 
 ## 4. Bind and obtain the SIP URI
+
+*(Inbound only — skip to [step 7](#7-place-outbound-sip-calls) if you are only placing outbound SIP calls.)*
 
 ```powershell
 .venv/Scripts/python sip_voice_agent.py bind --agent-name sip-live-demo --dry-run
@@ -343,7 +415,48 @@ a timed-out action. Hold/resume and summary delivery are not implemented here.
 For Genesys Cloud trunk, routing, authentication, and transfer settings, see
 [Genesys SIP integration](GENESYS.md).
 
-## 7. Remove test routing
+## 7. Place outbound SIP calls
+
+The same GPT Live Voice Agent can place outbound SIP calls using a `SipOutbound`
+connection. An inbound binding is not required. Set `SIP_OUTBOUND_CONNECTION_NAME`
+and `SIP_OUTBOUND_SOURCE_NUMBER` (an authorized E.164 caller ID) in `.env`, or
+pass `--connection` and `--from`:
+
+```powershell
+.venv/Scripts/python sip_voice_agent.py call --agent-name sip-live-demo --to +14255550123 --dry-run
+.venv/Scripts/python sip_voice_agent.py call --agent-name sip-live-demo --to +14255550123
+```
+
+Optional flags on `call`:
+
+- `--purpose "appointment_reminder"` for call categorization.
+- `--structured-inputs '{"customer_name":"Alex"}'` when your agent instructions
+  or `--greeting` reference `structured_inputs`.
+- `--idempotency-key <key>` (1–256 chars) to safely retry an uncertain POST
+  without placing duplicate calls. When omitted, the sample generates a UUID and
+  prints it in the output.
+
+`POST .../telephony/call_jobs` returns `202 Accepted` with a call-job ID,
+`etag`, `location`, and `retry_after`. Acceptance queues the call; it does not
+confirm that the recipient answered. Poll status with `call-jobs`:
+
+```powershell
+.venv/Scripts/python sip_voice_agent.py call-jobs --agent-name sip-live-demo
+.venv/Scripts/python sip_voice_agent.py call-jobs --agent-name sip-live-demo --job-id '<returned-job-id>'
+```
+
+To cancel a pending or ringing call job (reads the current ETag and sends
+`If-Match` on `:cancel`, without blind retries):
+
+```powershell
+.venv/Scripts/python sip_voice_agent.py cancel-call --agent-name sip-live-demo --job-id '<returned-job-id>' --dry-run
+.venv/Scripts/python sip_voice_agent.py cancel-call --agent-name sip-live-demo --job-id '<returned-job-id>' --yes
+```
+
+Track outbound call lifecycle through `call-jobs` and cancel pending or active
+jobs with `cancel-call` (`calls` lists inbound call history records).
+
+## 8. Remove test routing
 
 Hang up first. Delete only the binding you created:
 
@@ -370,9 +483,11 @@ After installing the requirements in step 1, run from the sample directory:
 Tests use the real dotenv parser and mock HTTP responses and credentials without
 calling live services.
 They cover direct model Responses delegation, required deployment configuration,
-connection reuse and creation, digest/IP ACL validation, ARM token isolation, secret-free output, exact binding
-fields, transfer declarations, target replacement, call-control requests,
-URL escaping, ETag cleanup, and failure propagation.
+optional template greetings, inbound and outbound connection reuse and creation,
+digest/IP ACL and trunk-target/codec validation, ARM token isolation, secret-free
+output, exact binding fields, outbound call-job creation/listing/cancellation,
+transfer declarations, target replacement, call-control requests, URL escaping,
+ETag cleanup, and failure propagation.
 They do **not** validate real SIP/TLS/RTP, model behavior, audio quality, or deployed
 feature gates. Those require the manual two-way call above.
 
@@ -380,3 +495,5 @@ feature gates. Those require the manual two-way call above.
 
 - [Voice Agent samples](../README.md)
 - [GPT Live Responses delegation microphone sample](../gpt_live/python/README.md)
+- [Connect a voice agent to telephony via SIP](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/voice-agent-telephony-channels-sip)
+- [Place outbound calls and manage campaigns](https://learn.microsoft.com/en-us/azure/foundry/agents/how-to/voice-agent-outbound-calls)

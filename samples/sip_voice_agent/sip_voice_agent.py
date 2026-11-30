@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create a GPT Live agent with model Responses delegation and bind a SIP connection."""
+"""Create a GPT Live agent with model Responses delegation for inbound and outbound SIP calls."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+import uuid
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -16,6 +17,9 @@ TOKEN_SCOPE = "https://ai.azure.com/.default"
 ARM_TOKEN_SCOPE = "https://management.azure.com/.default"
 CONNECTION_API_VERSION = "2025-06-01"
 FEATURE_HEADERS = {"Foundry-Features": "VoiceAgents=V1Preview"}
+DEFAULT_OUTBOUND_CODECS = "pcmu,pcma"
+SUPPORTED_OUTBOUND_CODECS = ("g722", "pcmu", "pcma", "opus", "amr-wb")
+OUTBOUND_INSTRUCTIONS_OPENING = "After your opening greeting, listen for the other party and respond naturally."
 
 # Separate frontend conversation instructions from backend response instructions.
 FRONTEND_INSTRUCTIONS = """You are a friendly telephone assistant. Speak in the caller's language.
@@ -64,15 +68,32 @@ def project_endpoint(value: str | None) -> str:
     return endpoint
 
 
+def e164_phone_number(value: str | None, name: str) -> str:
+    number = required(value, name)
+    if not re.fullmatch(r"\+[1-9][0-9]{6,14}", number):
+        raise ValueError(f"{name} must be an E.164 phone number using ASCII digits, such as +14255550100")
+    return number
+
+
 def voice_definition(model: str, voice: str, responses_model: str | None,
-                     transfer_targets: list[dict] | None = None) -> dict:
+                     transfer_targets: list[dict] | None = None,
+                     greeting: str | None = None,
+                     include_system_tools: bool = True) -> dict:
     targets = transfer_targets or []
+    if not include_system_tools and targets:
+        raise ValueError("--no-system-tools cannot be combined with --transfer-targets-file")
+    instructions = FRONTEND_INSTRUCTIONS
+    greeting_text = None
+    if greeting is not None:
+        greeting_text = required(greeting, "--greeting")
+        instructions = FRONTEND_INSTRUCTIONS.replace(
+            "Wait for the caller to speak first.", OUTBOUND_INSTRUCTIONS_OPENING, 1,
+        )
     definition = {
         "kind": "voice", "sub_protocol": "live", "model_type": "self_deployed",
         "model": required(model, "GPT_LIVE_MODEL_DEPLOYMENT / --live-model"),
-        "instructions": FRONTEND_INSTRUCTIONS,
+        "instructions": instructions,
         "store": False,
-        "tools": [{"type": "system", "name": "end_conversation"}],
         "audio": {
             "format": {"type": "audio/pcm", "rate": 24000},
             "output": {"voice": required(voice, "--voice")},
@@ -85,6 +106,10 @@ def voice_definition(model: str, voice: str, responses_model: str | None,
             },
         },
     }
+    if greeting_text is not None:
+        definition["greeting"] = {"type": "template", "text": greeting_text}
+    if include_system_tools:
+        definition["tools"] = [{"type": "system", "name": "end_conversation"}]
     if targets:
         definition["tools"].append({
             "type": "system", "name": "transfer", "timeout_seconds": 60,
@@ -133,6 +158,109 @@ def binding_body(connection: str, allowed_callers: list[str]) -> dict:
     return body
 
 
+def idempotency_key_value(value: str | None) -> str:
+    if value is None:
+        return str(uuid.uuid4())
+    key = required(value, "--idempotency-key")
+    if len(key) > 256 or any(ord(ch) < 32 or ord(ch) == 127 for ch in key):
+        raise ValueError("--idempotency-key must be 1-256 printable characters without control characters")
+    return key
+
+
+def structured_inputs_value(value: str | None) -> dict | None:
+    if value is None:
+        return None
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        raise ValueError("--structured-inputs must be a valid JSON object") from None
+    if not isinstance(parsed, dict):
+        raise ValueError("--structured-inputs must be a JSON object")
+    return parsed
+
+
+def call_job_body(connection: str | None, source: str | None, destination: str | None, *,
+                  purpose: str | None = None, structured_inputs: dict | None = None) -> dict:
+    body: dict = {
+        "connection_name": required(connection, "SIP_OUTBOUND_CONNECTION_NAME / --connection"),
+        "source": {"type": "phone_number", "value": e164_phone_number(source, "SIP_OUTBOUND_SOURCE_NUMBER / --from")},
+        "destination": {"type": "phone_number", "value": e164_phone_number(destination, "--to")},
+    }
+    if purpose is not None:
+        body["purpose"] = required(purpose, "--purpose")
+    if structured_inputs is not None:
+        body["structured_inputs"] = structured_inputs
+    return body
+
+
+def sip_outbound_target(value: str | None) -> str:
+    target = required(value, "SIP_OUTBOUND_TARGET / --target")
+    if (
+        any(ch.isspace() for ch in target)
+        or target.lower().startswith(("sip:", "sips:"))
+        or "://" in target
+        or any(ch in target for ch in "/?#@;[]")
+        or target.count(":") > 1
+    ):
+        raise ValueError("SIP outbound target must use <dns-host>[:<port>] without schemes, paths, or IP literals")
+    host = target
+    if ":" in target:
+        host, port_text = target.split(":", 1)
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", port_text) or not 1 <= int(port_text) <= 65535:
+            raise ValueError("SIP outbound target port must be an integer from 1 to 65535")
+    host_check = host[:-1] if host.endswith(".") else host
+    try:
+        ipaddress.ip_address(host_check)
+    except ValueError:
+        pass
+    else:
+        raise ValueError("SIP outbound target must be a DNS hostname (<dns-host>[:<port>]), not an IP literal")
+    labels = host_check.split(".")
+    if (
+        not 1 <= len(host_check) <= 253
+        or labels[-1].isdigit()
+        or not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label) for label in labels)
+    ):
+        raise ValueError("SIP outbound target must use a valid DNS hostname (<dns-host>[:<port>])")
+    return target
+
+
+def sip_outbound_codecs(value: str | None) -> str | None:
+    if value is None:
+        return None
+    raw = required(value, "SIP_OUTBOUND_CODECS / --codecs")
+    codecs: list[str] = []
+    seen: set[str] = set()
+    for entry in raw.split(","):
+        codec = entry.strip().lower()
+        if not codec or codec not in SUPPORTED_OUTBOUND_CODECS or codec in seen:
+            raise ValueError("SIP outbound codecs must be a unique comma-separated list from: "
+                             + ", ".join(SUPPORTED_OUTBOUND_CODECS))
+        seen.add(codec)
+        codecs.append(codec)
+    return ",".join(codecs)
+
+
+def sip_source_cidrs(value: str | None, *, allow_empty: bool, env_name: str) -> str:
+    if allow_empty and (value is None or value == ""):
+        return ""
+    cidrs = required(value, f"{env_name} for a new IP ACL connection")
+    entries = cidrs.split(",")
+    if len(cidrs) > 4096 or len(entries) > 64:
+        raise ValueError(f"{env_name} must contain at most 64 IPs or CIDRs (max 4096 characters)")
+    try:
+        for entry in entries:
+            stripped = entry.strip()
+            if not stripped or "%" in stripped:
+                raise ValueError
+            network = ipaddress.ip_network(stripped, strict=False)
+            if getattr(network.network_address, "ipv4_mapped", None) is not None:
+                raise ValueError
+    except ValueError:
+        raise ValueError(f"{env_name} must be a comma-separated list of IPv4/IPv6 addresses or CIDRs") from None
+    return cidrs
+
+
 def agent_path(name: str) -> str:
     return f"/agents/{quote(required(name, '--agent-name'), safe='')}"
 
@@ -154,33 +282,63 @@ def connection_path(resource_id: str | None, name: str | None) -> str:
     return resource_id + "/connections/" + name
 
 
-def connection_body(auth_type: str | None, *, preview: bool = False) -> dict:
-    auth_type = auth_type or "digest"
-    if auth_type == "digest":
-        if preview:
-            keys = {"username": "<from SIP_USERNAME>", "password": "<from SIP_PASSWORD>"}
+def connection_name_for_args(args) -> str | None:
+    if args.connection is not None:
+        return args.connection
+    if getattr(args, "direction", "inbound") == "outbound":
+        return os.getenv("SIP_OUTBOUND_CONNECTION_NAME")
+    return os.getenv("SIP_CONNECTION_NAME")
+
+
+def connection_body(auth_type: str | None, *, direction: str = "inbound",
+                    target: str | None = None, codecs: str | None = None,
+                    preview: bool = False) -> dict:
+    if direction == "inbound":
+        if target is not None or codecs is not None:
+            raise ValueError("--target and --codecs apply only to --direction outbound")
+        auth_type = auth_type or "digest"
+        if auth_type == "digest":
+            if preview:
+                keys = {"username": "<from SIP_USERNAME>", "password": "<from SIP_PASSWORD>"}
+            else:
+                username = required(os.getenv("SIP_USERNAME"), "SIP_USERNAME for a new digest connection")
+                password = os.getenv("SIP_PASSWORD")
+                required(password, "SIP_PASSWORD for a new digest connection")
+                keys = {"username": username, "password": password}  # Preserve password whitespace.
+        elif auth_type == "ip_acl":
+            if preview:
+                keys = {"source_cidrs": "<from SIP_SOURCE_CIDRS>"}
+            else:
+                keys = {"source_cidrs": sip_source_cidrs(
+                    os.getenv("SIP_SOURCE_CIDRS"), allow_empty=False, env_name="SIP_SOURCE_CIDRS",
+                )}
         else:
-            username = required(os.getenv("SIP_USERNAME"), "SIP_USERNAME for a new digest connection")
-            password = os.getenv("SIP_PASSWORD")
-            required(password, "SIP_PASSWORD for a new digest connection")
-            keys = {"username": username, "password": password}  # Preserve password whitespace.
-    elif auth_type == "ip_acl":
+            raise ValueError("SIP_AUTH_TYPE / --auth-type must be digest or ip_acl")
+        return {"properties": {
+            "category": "SipInbound", "target": "sip", "authType": "CustomKeys",
+            "metadata": {"sip_auth_type": auth_type}, "credentials": {"keys": keys},
+        }}
+    if direction == "outbound":
+        auth_type = auth_type or "ip_acl"
+        if auth_type != "ip_acl":
+            raise ValueError("SIP outbound connections support ip_acl authentication only (digest is not supported)")
+        resolved_target = (
+            "<from SIP_OUTBOUND_TARGET / --target>" if preview and target is None else sip_outbound_target(target)
+        )
+        normalized_codecs = sip_outbound_codecs(codecs) if codecs is not None else DEFAULT_OUTBOUND_CODECS
+        metadata = {"sip_auth_type": "ip_acl", "enabled_codecs": normalized_codecs}
         if preview:
-            keys = {"source_cidrs": "<from SIP_SOURCE_CIDRS>"}
+            keys = {"source_cidrs": "<from SIP_OUTBOUND_SOURCE_CIDRS or empty>"}
         else:
-            cidrs = required(os.getenv("SIP_SOURCE_CIDRS"), "SIP_SOURCE_CIDRS for a new IP ACL connection")
-            try:
-                for cidr in cidrs.split(","):
-                    ipaddress.ip_network(cidr.strip(), strict=False)
-            except ValueError:
-                raise ValueError("SIP_SOURCE_CIDRS must be a non-empty, comma-separated list of IPs or CIDRs") from None
-            keys = {"source_cidrs": cidrs}
+            keys = {"source_cidrs": sip_source_cidrs(
+                os.getenv("SIP_OUTBOUND_SOURCE_CIDRS"), allow_empty=True, env_name="SIP_OUTBOUND_SOURCE_CIDRS",
+            )}
+        return {"properties": {
+            "category": "SipOutbound", "target": resolved_target, "authType": "CustomKeys",
+            "metadata": metadata, "credentials": {"keys": keys},
+        }}
     else:
-        raise ValueError("SIP_AUTH_TYPE / --auth-type must be digest or ip_acl")
-    return {"properties": {
-        "category": "SipInbound", "target": "sip", "authType": "CustomKeys",
-        "metadata": {"sip_auth_type": auth_type}, "credentials": {"keys": keys},
-    }}
+        raise ValueError("--direction must be inbound or outbound")
 
 
 def arm_request(session, credential, method: str, path: str, *, allow_not_found: bool = False, **kwargs):
@@ -202,29 +360,70 @@ def arm_request(session, credential, method: str, path: str, *, allow_not_found:
     return response
 
 
+def resolve_connection_settings(args) -> tuple[str, str, str, str, str | None, str | None, str | None]:
+    direction = getattr(args, "direction", "inbound") or "inbound"
+    expected_category = "SipOutbound" if direction == "outbound" else "SipInbound"
+    conn_name = connection_name_for_args(args)
+    path = connection_path(args.project_resource_id, conn_name)
+    auth_type = args.auth_type if args.auth_type is not None else (
+        None if direction == "outbound" else (os.getenv("SIP_AUTH_TYPE") or None)
+    )
+    target = args.target if getattr(args, "target", None) is not None else (
+        (os.getenv("SIP_OUTBOUND_TARGET") or None) if direction == "outbound" else None
+    )
+    codecs = args.codecs if getattr(args, "codecs", None) is not None else (
+        (os.getenv("SIP_OUTBOUND_CODECS") or None) if direction == "outbound" else None
+    )
+    if direction == "inbound" and (target is not None or codecs is not None):
+        raise ValueError("--target and --codecs apply only to --direction outbound")
+    if direction == "outbound":
+        if auth_type is not None and auth_type != "ip_acl":
+            raise ValueError("SIP outbound connections support ip_acl authentication only (digest is not supported)")
+        if target is not None:
+            target = sip_outbound_target(target)
+        if codecs is not None:
+            codecs = sip_outbound_codecs(codecs)
+    return direction, expected_category, conn_name, path, auth_type, target, codecs
+
+
 def prepare_connection(args, send):
-    path = connection_path(args.project_resource_id, args.connection)
+    direction, expected_category, conn_name, path, auth_type, target, codecs = resolve_connection_settings(args)
     if args.dry_run:
         return {"method": "GET", "path": path, "if_missing": {
-            "method": "PUT", "body": connection_body(args.auth_type, preview=True),
+            "method": "PUT", "body": connection_body(
+                auth_type, direction=direction, target=target, codecs=codecs, preview=True,
+            ),
         }}
     current = send("GET", path, allow_not_found=True)
     created = current.status_code == 404
     if created:
-        result = send("PUT", path, json=connection_body(args.auth_type))
+        result = send("PUT", path, json=connection_body(
+            auth_type, direction=direction, target=target, codecs=codecs,
+        ))
         if result.status_code == 202:
             raise RuntimeError("Connection creation was accepted but is not confirmed complete; "
-                               "inspect the connection in ARM before retrying or binding")
+                               "inspect the connection in ARM before retrying or using it")
         current = send("GET", path)
     properties = current.json().get("properties") or {}
-    if properties.get("category") != "SipInbound" or properties.get("authType") != "CustomKeys":
-        raise ValueError("Connection must be SipInbound with CustomKeys; choose another name, not an update")
-    auth_type = ((properties.get("metadata") or {}).get("sip_auth_type") or "digest").strip().lower()
-    if auth_type not in ("digest", "ip_acl") or (args.auth_type and args.auth_type != auth_type):
+    if properties.get("category") != expected_category or properties.get("authType") != "CustomKeys":
+        raise ValueError(f"Connection must be {expected_category} with CustomKeys; choose another name, not an update")
+    actual_auth = ((properties.get("metadata") or {}).get("sip_auth_type") or "digest").strip().lower()
+    if direction == "outbound":
+        if actual_auth != "ip_acl":
+            raise ValueError("SIP outbound connections support ip_acl authentication only; "
+                             "use an ip_acl SipOutbound connection or choose another name")
+        actual_target = properties.get("target")
+        if target is not None and actual_target != target:
+            raise ValueError("Existing SipOutbound connection target does not match --target / SIP_OUTBOUND_TARGET; "
+                             "omit it or choose another name")
+        # Never print a server response that could include credentials.
+        return {"connection_name": conn_name.strip(), "resource_id": path, "category": "SipOutbound",
+                "target": actual_target, "status": "created" if created else "existing", "auth_type": actual_auth}
+    if actual_auth not in ("digest", "ip_acl") or (auth_type and auth_type != actual_auth):
         raise ValueError("Connection authentication mode does not match; use its mode or choose another name")
     # Never print a server response that could include credentials.
-    return {"connection_name": args.connection.strip(), "resource_id": path,
-            "status": "created" if created else "existing", "auth_type": auth_type}
+    return {"connection_name": conn_name.strip(), "resource_id": path,
+            "status": "created" if created else "existing", "auth_type": actual_auth}
 
 
 def request(session, credential, endpoint: str, method: str, path: str, **kwargs):
@@ -253,8 +452,12 @@ def execute(args, send):
     if args.command == "create":
         body = {
             "name": required(args.agent_name, "--agent-name"),
-            "definition": voice_definition(args.live_model, args.voice, args.responses_model,
-                transfer_targets_body(args.transfer_targets_file)["transfer_targets"] if args.transfer_targets_file else None),
+            "definition": voice_definition(
+                args.live_model, args.voice, args.responses_model,
+                transfer_targets_body(args.transfer_targets_file)["transfer_targets"] if args.transfer_targets_file else None,
+                greeting=getattr(args, "greeting", None),
+                include_system_tools=not getattr(args, "no_system_tools", False),
+            ),
         }
         if args.dry_run:
             return {"method": "POST", "path": "/agents", "body": body}
@@ -262,6 +465,7 @@ def execute(args, send):
 
     path = agent_path(args.agent_name)
     bindings = path + "/telephony/bindings"
+    call_jobs = path + "/telephony/call_jobs"
     if args.command == "targets":
         targets_path = path + "/telephony/transfer_targets"
         if not args.file:
@@ -296,6 +500,53 @@ def execute(args, send):
         binding = response.json()
         # Print the server-owned ID/URI unchanged. Never construct a SIP address.
         return {"binding": binding, "etag": response.headers.get("ETag")}
+    if args.command == "call":
+        body = call_job_body(
+            args.connection if args.connection is not None else os.getenv("SIP_OUTBOUND_CONNECTION_NAME"),
+            args.source if args.source is not None else os.getenv("SIP_OUTBOUND_SOURCE_NUMBER"),
+            args.destination,
+            purpose=args.purpose,
+            structured_inputs=structured_inputs_value(args.structured_inputs),
+        )
+        key = idempotency_key_value(args.idempotency_key)
+        if args.dry_run:
+            return {"method": "POST", "path": call_jobs, "headers": {"Idempotency-Key": key}, "body": body}
+        response = send("POST", call_jobs, json=body, headers={"Idempotency-Key": key})
+        return {
+            "call_job": response.json(), "etag": response.headers.get("ETag"),
+            "location": response.headers.get("Location"), "retry_after": response.headers.get("Retry-After"),
+            "idempotency_key": key,
+        }
+    if args.command == "call-jobs":
+        if args.job_id:
+            if args.status is not None:
+                raise ValueError("--status cannot be combined with --job-id")
+            job_path = call_jobs + "/" + quote(required(args.job_id, "--job-id"), safe="")
+            if args.dry_run:
+                return {"method": "GET", "path": job_path}
+            response = send("GET", job_path)
+            return {"call_job": response.json(), "etag": response.headers.get("ETag")}
+        params: dict = {"limit": 20}
+        if args.status is not None:
+            params["status"] = required(args.status, "--status")
+        if args.dry_run:
+            return {"method": "GET", "path": call_jobs, "params": params}
+        return send("GET", call_jobs, params=params).json()
+    if args.command == "cancel-call":
+        job_path = call_jobs + "/" + quote(required(args.job_id, "--job-id"), safe="")
+        if args.dry_run:
+            return {"method": "GET", "path": job_path, "then": {
+                "method": "POST", "path": job_path + ":cancel", "headers": {"If-Match": "<ETag from GET>"},
+            }}
+        if not args.yes:
+            raise ValueError("Pass --yes to request cancellation of this outbound call job")
+        current = send("GET", job_path)
+        etag = current.headers.get("ETag")
+        if not etag or not etag.strip() or etag == "*":
+            raise RuntimeError("Call job GET returned no usable ETag; no cancel request was sent")
+        response = send("POST", job_path + ":cancel", headers={"If-Match": etag})
+        return {"call_job": response.json(), "etag": response.headers.get("ETag"),
+                "retry_after": response.headers.get("Retry-After")}
     if args.command == "calls":
         if args.call_id:
             return send("GET", path + "/telephony/calls/" + quote(args.call_id, safe="")).json()
@@ -325,10 +576,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--project-endpoint", default=os.getenv("PROJECT_ENDPOINT"))
     commands = parser.add_subparsers(dest="command", required=True)
     connection = commands.add_parser("connection", help="Reuse a SIP connection or create it if missing (ARM)")
+    connection.add_argument("--direction", choices=("inbound", "outbound"), default="inbound",
+                            help="SIP connection direction: inbound (SipInbound) or outbound (SipOutbound)")
     connection.add_argument("--project-resource-id", default=os.getenv("PROJECT_RESOURCE_ID"))
-    connection.add_argument("--connection", default=os.getenv("SIP_CONNECTION_NAME"))
-    connection.add_argument("--auth-type", choices=("digest", "ip_acl"), default=os.getenv("SIP_AUTH_TYPE"),
-                            help="New connection mode (default: digest); if set, must match an existing connection")
+    connection.add_argument("--connection", default=None,
+                            help="Connection name (defaults to SIP_CONNECTION_NAME or SIP_OUTBOUND_CONNECTION_NAME)")
+    connection.add_argument("--auth-type", choices=("digest", "ip_acl"), default=None,
+                            help="Inbound default: digest (or SIP_AUTH_TYPE); outbound supports ip_acl only")
+    connection.add_argument("--target", default=None,
+                            help="Outbound SIP trunk/SBC <dns-host>[:<port>] (defaults to SIP_OUTBOUND_TARGET)")
+    connection.add_argument("--codecs", default=None,
+                            help="Outbound codec preference order (defaults to SIP_OUTBOUND_CODECS or pcmu,pcma)")
     connection.add_argument("--dry-run", action="store_true", help="Preview without credentials, secrets, or network calls")
     create = commands.add_parser("create", help="Create a GPT Live agent with model Responses delegation")
     create.add_argument("--agent-name", required=True)
@@ -336,13 +594,36 @@ def build_parser() -> argparse.ArgumentParser:
     create.add_argument("--voice", default="marin")
     create.add_argument("--responses-model", default=os.getenv("RESPONSES_MODEL_DEPLOYMENT"),
                         help="Model deployment used directly by the Responses backend (not an Agent name)")
+    create.add_argument("--greeting", help="Optional template greeting spoken at call start (recommended for outbound calls)")
     create.add_argument("--transfer-targets-file", help="JSON target configuration used to declare the shared transfer system tool")
+    create.add_argument("--no-system-tools", action="store_true",
+                        help="Omit definition.tools on regions where shared Live system tools are not yet deployed")
     create.add_argument("--dry-run", action="store_true", help="Print JSON without authentication or network calls")
     bind = commands.add_parser("bind", help="Create a SIP binding to an existing connection")
     bind.add_argument("--agent-name", required=True)
     bind.add_argument("--connection", default=os.getenv("SIP_CONNECTION_NAME"))
     bind.add_argument("--allowed-caller", action="append", default=[], help="Optional E.164 caller or supported anchored pattern; repeatable")
     bind.add_argument("--dry-run", action="store_true")
+    call = commands.add_parser("call", help="Place one outbound SIP call job using a SipOutbound connection")
+    call.add_argument("--agent-name", required=True)
+    call.add_argument("--connection", default=None, help="SipOutbound connection name (defaults to SIP_OUTBOUND_CONNECTION_NAME)")
+    call.add_argument("--from", dest="source", default=None,
+                      help="Authorized E.164 caller number (defaults to SIP_OUTBOUND_SOURCE_NUMBER)")
+    call.add_argument("--to", dest="destination", required=True, help="Recipient E.164 phone number")
+    call.add_argument("--purpose", help="Optional non-empty call purpose")
+    call.add_argument("--structured-inputs", help="Optional JSON object passed as agent structured_inputs")
+    call.add_argument("--idempotency-key", help="Optional 1-256 char key for safe retries (default: generated UUID)")
+    call.add_argument("--dry-run", action="store_true")
+    call_jobs = commands.add_parser("call-jobs", help="Read one outbound call job or the latest call-job page")
+    call_jobs.add_argument("--agent-name", required=True)
+    call_jobs.add_argument("--job-id")
+    call_jobs.add_argument("--status", help="Optional status filter when listing call jobs")
+    call_jobs.add_argument("--dry-run", action="store_true")
+    cancel_call = commands.add_parser("cancel-call", help="Cancel a pending or ringing outbound call job using its ETag")
+    cancel_call.add_argument("--agent-name", required=True)
+    cancel_call.add_argument("--job-id", required=True)
+    cancel_call.add_argument("--yes", action="store_true", help="Confirm cancellation of the outbound call job")
+    cancel_call.add_argument("--dry-run", action="store_true")
     show = commands.add_parser("show", help="Read a binding or the first SIP binding page")
     show.add_argument("--agent-name", required=True)
     show.add_argument("--binding-id")
@@ -381,7 +662,7 @@ def main() -> None:
         result = execute(args, None)
     else:
         if args.command == "connection":
-            connection_path(args.project_resource_id, args.connection)
+            resolve_connection_settings(args)
         else:
             endpoint = project_endpoint(args.project_endpoint)
         import requests
