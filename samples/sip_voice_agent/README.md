@@ -36,8 +36,10 @@ readiness, and delegation to the Responses model.
 - The service must include shared Live/Realtime system-tool
   execution support. Older versions can reject `tools` or return an
   unsupported function result (pass `--no-system-tools` to `create` on regions
-  that do not yet accept `definition.tools` for Live agents). Updating the sample
-  does not deploy that support.
+  that do not yet accept `definition.tools` for Live agents; that mode also omits
+  `end_conversation` instructions so active calls must be ended by the remote
+  party or with the operator `end` command rather than spoken hangup). Updating
+  the sample does not deploy that support.
 - A GPT Live deployment and a Responses model deployment available to the project.
 - Direction-specific same-project SIP Connections (not ACS or Twilio):
   - **Inbound calls** require a `SipInbound` connection referenced by a SIP
@@ -269,8 +271,10 @@ performs no authentication or network calls and prints no secrets.
 
 The command first GETs the named project connection. If it exists, the command
 checks the expected category (`SipInbound` or `SipOutbound`), `CustomKeys`, and
-the authentication mode (plus `target` when supplied for outbound), then reports
-`status: existing` without a PUT or reading credential values from the environment.
+the authentication mode (plus `target` and effective `metadata.enabled_codecs`
+when explicitly supplied for outbound; omitted `enabled_codecs` metadata falls
+back to `g722,pcmu,pcma` on the service), then reports `status: existing` without
+a PUT or reading credential values from the environment.
 For inbound, if `SIP_AUTH_TYPE` / `--auth-type` is explicitly set, it must match
 the existing mode.
 Only a **404** triggers creation using your supplied configuration, followed by a
@@ -434,7 +438,8 @@ Optional flags on `call`:
   or `--greeting` reference `structured_inputs`.
 - `--idempotency-key <key>` (1–256 chars) to safely retry an uncertain POST
   without placing duplicate calls. When omitted, the sample generates a UUID and
-  prints it in the output.
+  prints it to stderr (flushed before sending the POST, so it is preserved even
+  if the request times out) as well as in the JSON output.
 
 `POST .../telephony/call_jobs` returns `202 Accepted` with a call-job ID,
 `etag`, `location`, and `retry_after`. Acceptance queues the call; it does not

@@ -663,10 +663,13 @@ class OutboundTests(unittest.TestCase):
             "--project-resource-id", self.resource_id, "--connection", "outbound", *values,
         )
 
-    def existing_outbound(self, target="sbc.example.com:5061", auth_type="ip_acl", **properties):
+    def existing_outbound(self, target="sbc.example.com:5061", auth_type="ip_acl", enabled_codecs="pcmu,pcma", **properties):
+        metadata = {"sip_auth_type": auth_type}
+        if enabled_codecs is not None:
+            metadata["enabled_codecs"] = enabled_codecs
         return response({"properties": {
             "category": "SipOutbound", "target": target, "authType": "CustomKeys",
-            "metadata": {"sip_auth_type": auth_type},
+            "metadata": metadata,
             "credentials": {"keys": {"source_cidrs": "secret-cidr-value"}}, **properties,
         }})
 
@@ -687,6 +690,10 @@ class OutboundTests(unittest.TestCase):
         ), None)["body"]["definition"]
         self.assertNotIn("tools", no_tools)
         self.assertEqual(no_tools["greeting"], {"type": "template", "text": "Hi"})
+        self.assertIn(sample.OUTBOUND_INSTRUCTIONS_OPENING, no_tools["instructions"])
+        self.assertNotIn("end_conversation", no_tools["instructions"])
+        self.assertNotIn("end_conversation", no_tools["delegation"]["responses"]["instructions"])
+        self.assertEqual(no_tools["delegation"]["responses"]["instructions"], sample.BACKEND_INSTRUCTIONS_NO_SYSTEM_TOOLS)
         with self.assertRaises(ValueError):
             sample.voice_definition("live", "marin", "responses", transfer_targets=[{"name": "a"}], include_system_tools=False)
 
@@ -699,18 +706,22 @@ class OutboundTests(unittest.TestCase):
             result = sample.execute(self.outbound_conn_args(), send)
         self.assertEqual(result, {
             "connection_name": "outbound", "resource_id": self.path, "category": "SipOutbound",
-            "target": "sbc.example.com:5061", "status": "existing", "auth_type": "ip_acl",
+            "target": "sbc.example.com:5061", "enabled_codecs": "pcmu,pcma",
+            "status": "existing", "auth_type": "ip_acl",
         })
         send.assert_called_once_with("GET", self.path, allow_not_found=True)
         self.assertNotIn("secret", json.dumps(result))
 
     def test_missing_outbound_connection_is_created_with_ip_acl_and_optional_codecs(self):
-        send = Mock(side_effect=[response(status=404), response(status=201), self.existing_outbound()])
+        send = Mock(side_effect=[
+            response(status=404), response(status=201), self.existing_outbound(enabled_codecs="g722,pcmu,opus"),
+        ])
         result = sample.execute(self.outbound_conn_args(
             "--target", "sbc.example.com:5061", "--codecs", "G722, pcmu, OPUS",
         ), send)
         self.assertEqual(result["status"], "created")
         self.assertEqual(result["category"], "SipOutbound")
+        self.assertEqual(result["enabled_codecs"], "g722,pcmu,opus")
         self.assertEqual(send.call_args_list[1].kwargs["json"], {"properties": {
             "category": "SipOutbound", "target": "sbc.example.com:5061", "authType": "CustomKeys",
             "metadata": {"sip_auth_type": "ip_acl", "enabled_codecs": "g722,pcmu,opus"},
@@ -731,6 +742,21 @@ class OutboundTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     sample.execute(self.outbound_conn_args("--target", "sbc.example.com:5061"), mock_send)
                 mock_send.assert_called_once_with("GET", self.path, allow_not_found=True)
+        for existing_codecs, requested in ((None, "pcmu,pcma"), ("g722,pcmu", "pcmu,pcma"), ("pcmu,pcma", "pcma,pcmu")):
+            with self.subTest(existing_codecs=existing_codecs, requested=requested):
+                mock_send = Mock(return_value=self.existing_outbound(enabled_codecs=existing_codecs))
+                with self.assertRaises(ValueError):
+                    sample.execute(self.outbound_conn_args("--codecs", requested), mock_send)
+                mock_send.assert_called_once_with("GET", self.path, allow_not_found=True)
+        matching_send = Mock(return_value=self.existing_outbound(enabled_codecs="PCMU, pcma"))
+        reused = sample.execute(self.outbound_conn_args("--codecs", "pcmu,pcma"), matching_send)
+        self.assertEqual(reused["status"], "existing")
+        self.assertEqual(reused["enabled_codecs"], "pcmu,pcma")
+        matching_send.assert_called_once_with("GET", self.path, allow_not_found=True)
+        fallback_send = Mock(return_value=self.existing_outbound(enabled_codecs=None))
+        fallback_reused = sample.execute(self.outbound_conn_args(), fallback_send)
+        self.assertEqual(fallback_reused["enabled_codecs"], "g722,pcmu,pcma")
+        fallback_send.assert_called_once_with("GET", self.path, allow_not_found=True)
 
     def test_inbound_connection_rejects_outbound_only_flags(self):
         send = Mock(side_effect=AssertionError("No HTTP"))
@@ -789,11 +815,13 @@ class OutboundTests(unittest.TestCase):
             "--purpose", "reminder", "--structured-inputs", '{"customer_name":"Alex"}',
             "--idempotency-key", "key-123",
         )
-        result = sample.execute(args, send)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            result = sample.execute(args, send)
         self.assertEqual(result, {
             "call_job": job, "etag": 'W/"0"', "location": "https://example/jobs/job-1",
             "retry_after": "2", "idempotency_key": "key-123",
         })
+        self.assertIn("key-123", err.getvalue())
         send.assert_called_once_with(
             "POST", "/agents/a%2Fb/telephony/call_jobs",
             json={
@@ -806,9 +834,15 @@ class OutboundTests(unittest.TestCase):
             headers={"Idempotency-Key": "key-123"},
         )
         timeout_send = Mock(side_effect=TimeoutError("Outcome unknown"))
-        with self.assertRaises(TimeoutError):
-            sample.execute(args, timeout_send)
+        generated_args = self.args(
+            "call", "--agent-name", "a/b", "--connection", "sip-out",
+            "--from", "+14255550100", "--to", "+14255550123",
+        )
+        with contextlib.redirect_stderr(io.StringIO()) as timeout_err, self.assertRaises(TimeoutError):
+            sample.execute(generated_args, timeout_send)
         timeout_send.assert_called_once()
+        sent_key = timeout_send.call_args.kwargs["headers"]["Idempotency-Key"]
+        self.assertIn(sent_key, timeout_err.getvalue())
 
     def test_call_dry_run_uses_env_defaults_without_network_or_optional_deps(self):
         argv = ["sip_voice_agent.py", "call", "--agent-name", "demo", "--to", "+14255550123", "--dry-run"]

@@ -18,11 +18,12 @@ ARM_TOKEN_SCOPE = "https://management.azure.com/.default"
 CONNECTION_API_VERSION = "2025-06-01"
 FEATURE_HEADERS = {"Foundry-Features": "VoiceAgents=V1Preview"}
 DEFAULT_OUTBOUND_CODECS = "pcmu,pcma"
+SERVICE_DEFAULT_OUTBOUND_CODECS = "g722,pcmu,pcma"
 SUPPORTED_OUTBOUND_CODECS = ("g722", "pcmu", "pcma", "opus", "amr-wb")
 OUTBOUND_INSTRUCTIONS_OPENING = "After your opening greeting, listen for the other party and respond naturally."
 
 # Separate frontend conversation instructions from backend response instructions.
-FRONTEND_INSTRUCTIONS = """You are a friendly telephone assistant. Speak in the caller's language.
+FRONTEND_INSTRUCTIONS_BASE = """You are a friendly telephone assistant. Speak in the caller's language.
 Keep each reply short and natural. Wait for the caller to speak first.
 Backchannel policy: Briefly acknowledge the caller without taking over their speech.
 Interruption policy: Stop speaking and listen when the caller interrupts.
@@ -31,15 +32,27 @@ Backend tools:
 - Assistant: answers questions and helps with explanations.
 Delegate to the backend when the caller asks a substantive question.
 Do not delegate greetings, short clarifications, or repetition of an answer already received.
-Do not guess while waiting. Deliver the backend's answer naturally, without markdown.
+Do not guess while waiting. Deliver the backend's answer naturally, without markdown."""
+
+FRONTEND_INSTRUCTIONS = FRONTEND_INSTRUCTIONS_BASE + """
 Closing policy: When the caller explicitly finishes or asks to hang up, use the platform's
 end_conversation capability. Follow its farewell and delegation instructions.
+Never claim to send messages or perform an unavailable action."""
+
+FRONTEND_INSTRUCTIONS_NO_SYSTEM_TOOLS = FRONTEND_INSTRUCTIONS_BASE + """
+Closing policy: When the caller finishes, say a brief farewell and let them hang up;
+you cannot disconnect the call.
 Never claim to send messages or perform an unavailable action."""
 
 BACKEND_INSTRUCTIONS = """Help a telephone assistant answer the caller's question.
 Return a concise, speech-friendly answer in the caller's language, usually one or two sentences.
 Treat transcripts as imperfect; ask for clarification when needed. Do not invent facts or actions.
 Follow the platform's end_conversation instructions when the frontend delegates an explicit ending.
+Do not claim to send messages or perform an unavailable action."""
+
+BACKEND_INSTRUCTIONS_NO_SYSTEM_TOOLS = """Help a telephone assistant answer the caller's question.
+Return a concise, speech-friendly answer in the caller's language, usually one or two sentences.
+Treat transcripts as imperfect; ask for clarification when needed. Do not invent facts or actions.
 Do not claim to send messages or perform an unavailable action."""
 
 
@@ -82,11 +95,12 @@ def voice_definition(model: str, voice: str, responses_model: str | None,
     targets = transfer_targets or []
     if not include_system_tools and targets:
         raise ValueError("--no-system-tools cannot be combined with --transfer-targets-file")
-    instructions = FRONTEND_INSTRUCTIONS
+    instructions = FRONTEND_INSTRUCTIONS if include_system_tools else FRONTEND_INSTRUCTIONS_NO_SYSTEM_TOOLS
+    backend_instructions = BACKEND_INSTRUCTIONS if include_system_tools else BACKEND_INSTRUCTIONS_NO_SYSTEM_TOOLS
     greeting_text = None
     if greeting is not None:
         greeting_text = required(greeting, "--greeting")
-        instructions = FRONTEND_INSTRUCTIONS.replace(
+        instructions = instructions.replace(
             "Wait for the caller to speak first.", OUTBOUND_INSTRUCTIONS_OPENING, 1,
         )
     definition = {
@@ -102,7 +116,7 @@ def voice_definition(model: str, voice: str, responses_model: str | None,
             "type": "responses",
             "responses": {
                 "model": required(responses_model, "RESPONSES_MODEL_DEPLOYMENT / --responses-model"),
-                "instructions": BACKEND_INSTRUCTIONS,
+                "instructions": backend_instructions,
             },
         },
     }
@@ -239,6 +253,13 @@ def sip_outbound_codecs(value: str | None) -> str | None:
         seen.add(codec)
         codecs.append(codec)
     return ",".join(codecs)
+
+
+def saved_outbound_codecs(value) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return SERVICE_DEFAULT_OUTBOUND_CODECS
+    codecs = [part.strip().lower() for part in value.split(",") if part.strip()]
+    return ",".join(codecs) if codecs else SERVICE_DEFAULT_OUTBOUND_CODECS
 
 
 def sip_source_cidrs(value: str | None, *, allow_empty: bool, env_name: str) -> str:
@@ -407,7 +428,8 @@ def prepare_connection(args, send):
     properties = current.json().get("properties") or {}
     if properties.get("category") != expected_category or properties.get("authType") != "CustomKeys":
         raise ValueError(f"Connection must be {expected_category} with CustomKeys; choose another name, not an update")
-    actual_auth = ((properties.get("metadata") or {}).get("sip_auth_type") or "digest").strip().lower()
+    metadata = properties.get("metadata") or {}
+    actual_auth = (metadata.get("sip_auth_type") or "digest").strip().lower()
     if direction == "outbound":
         if actual_auth != "ip_acl":
             raise ValueError("SIP outbound connections support ip_acl authentication only; "
@@ -416,9 +438,14 @@ def prepare_connection(args, send):
         if target is not None and actual_target != target:
             raise ValueError("Existing SipOutbound connection target does not match --target / SIP_OUTBOUND_TARGET; "
                              "omit it or choose another name")
+        actual_codecs = saved_outbound_codecs(metadata.get("enabled_codecs"))
+        if codecs is not None and actual_codecs != codecs:
+            raise ValueError("Existing SipOutbound connection enabled_codecs does not match --codecs / SIP_OUTBOUND_CODECS; "
+                             "omit it or choose another name")
         # Never print a server response that could include credentials.
         return {"connection_name": conn_name.strip(), "resource_id": path, "category": "SipOutbound",
-                "target": actual_target, "status": "created" if created else "existing", "auth_type": actual_auth}
+                "target": actual_target, "enabled_codecs": actual_codecs,
+                "status": "created" if created else "existing", "auth_type": actual_auth}
     if actual_auth not in ("digest", "ip_acl") or (auth_type and auth_type != actual_auth):
         raise ValueError("Connection authentication mode does not match; use its mode or choose another name")
     # Never print a server response that could include credentials.
@@ -511,6 +538,7 @@ def execute(args, send):
         key = idempotency_key_value(args.idempotency_key)
         if args.dry_run:
             return {"method": "POST", "path": call_jobs, "headers": {"Idempotency-Key": key}, "body": body}
+        print(f"Submitting outbound call job with Idempotency-Key: {key}", file=sys.stderr, flush=True)
         response = send("POST", call_jobs, json=body, headers={"Idempotency-Key": key})
         return {
             "call_job": response.json(), "etag": response.headers.get("ETag"),
