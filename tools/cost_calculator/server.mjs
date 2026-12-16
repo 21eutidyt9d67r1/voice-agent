@@ -16,7 +16,7 @@ const server = createServer(async (req, res) => {
     return;
   }
   const file = path === "/" ? "index.html" : path.slice(1);
-  if (!["GET", "HEAD"].includes(req.method) || !allowed.has(file)) {
+  if (!["GET", "HEAD"].includes(req.method) || !(allowed.has(file) || /^prices\/[a-z0-9]+\.json$/.test(file))) {
     res.writeHead(404).end("Not found");
     return;
   }

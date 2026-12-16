@@ -74,6 +74,10 @@ export function getRates(snapshot, model, hosting, pipeline = model.managedPipel
   const sources = {};
   const usesGlobalReference = hosting === "managed" && !model.tier;
   function read(key, name, unit = "tokens") {
+    if (snapshot.unpublished?.includes(name)) {
+      rates[key] = null;
+      return;
+    }
     rates[key] = meterRate(snapshot, name, unit);
     sources[key] = snapshot.meters.find(m => m.meterName === name);
     evidence.push(name);

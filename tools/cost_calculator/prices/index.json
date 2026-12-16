@@ -1,0 +1,145 @@
+{
+  "retrievedAt": "2026-12-15",
+  "regions": [
+    {
+      "id": "australiaeast",
+      "name": "Australia East",
+      "unpublished": 0
+    },
+    {
+      "id": "brazilsouth",
+      "name": "Brazil South",
+      "unpublished": 0
+    },
+    {
+      "id": "canadacentral",
+      "name": "Canada Central",
+      "unpublished": 34
+    },
+    {
+      "id": "canadaeast",
+      "name": "Canada East",
+      "unpublished": 0
+    },
+    {
+      "id": "centralindia",
+      "name": "Central India",
+      "unpublished": 57
+    },
+    {
+      "id": "centralus",
+      "name": "Central US",
+      "unpublished": 2
+    },
+    {
+      "id": "eastus",
+      "name": "East US",
+      "unpublished": 0
+    },
+    {
+      "id": "eastus2",
+      "name": "East US 2",
+      "unpublished": 0
+    },
+    {
+      "id": "francecentral",
+      "name": "France Central",
+      "unpublished": 0
+    },
+    {
+      "id": "germanywestcentral",
+      "name": "Germany West Central",
+      "unpublished": 0
+    },
+    {
+      "id": "italynorth",
+      "name": "Italy North",
+      "unpublished": 25
+    },
+    {
+      "id": "japaneast",
+      "name": "Japan East",
+      "unpublished": 0
+    },
+    {
+      "id": "japanwest",
+      "name": "Japan West",
+      "unpublished": 51
+    },
+    {
+      "id": "koreacentral",
+      "name": "Korea Central",
+      "unpublished": 0
+    },
+    {
+      "id": "northcentralus",
+      "name": "North Central US",
+      "unpublished": 0
+    },
+    {
+      "id": "norwayeast",
+      "name": "Norway East",
+      "unpublished": 0
+    },
+    {
+      "id": "southafricanorth",
+      "name": "South Africa North",
+      "unpublished": 0
+    },
+    {
+      "id": "southcentralus",
+      "name": "South Central US",
+      "unpublished": 0
+    },
+    {
+      "id": "southeastasia",
+      "name": "Southeast Asia",
+      "unpublished": 25
+    },
+    {
+      "id": "southindia",
+      "name": "South India",
+      "unpublished": 0
+    },
+    {
+      "id": "swedencentral",
+      "name": "Sweden Central",
+      "unpublished": 0
+    },
+    {
+      "id": "switzerlandnorth",
+      "name": "Switzerland North",
+      "unpublished": 0
+    },
+    {
+      "id": "uaenorth",
+      "name": "UAE North",
+      "unpublished": 0
+    },
+    {
+      "id": "uksouth",
+      "name": "UK South",
+      "unpublished": 0
+    },
+    {
+      "id": "westeurope",
+      "name": "West Europe",
+      "unpublished": 0
+    },
+    {
+      "id": "westus",
+      "name": "West US",
+      "unpublished": 0
+    },
+    {
+      "id": "westus2",
+      "name": "West US 2",
+      "unpublished": 25
+    },
+    {
+      "id": "westus3",
+      "name": "West US 3",
+      "unpublished": 0
+    }
+  ]
+}

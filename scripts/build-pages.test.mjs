@@ -24,6 +24,8 @@ async function fixture(t) {
   for (const name of ["index.html", "styles.css", "app.mjs", "calculator.mjs", "prices.json", "favicon.svg"]) {
     await writeFile(join(calculator, name), name === "index.html" ? marker : "");
   }
+  await mkdir(join(calculator, "prices"));
+  for (const name of ["index.json", "westeurope.json"]) await writeFile(join(calculator, "prices", name), "{}");
   await writeFile(join(calculator, ".env"), "must not ship");
   await writeFile(join(calculator, "server.mjs"), "must not ship");
   await writeFile(join(demo, "index.html"), '<audio src="./sample.mp3"></audio>');
@@ -46,7 +48,8 @@ test("new catalog entries publish with nested assets; only public assets ship", 
   assert.deepEqual(await readFile(join(f.output, "demos", "new-demo", "sample.mp3")), await readFile(join(f.demo, "sample.mp3")));
   assert.deepEqual((await readdir(join(f.output, "demos"))).sort(), ["new-demo"]);
   assert.deepEqual((await readdir(join(f.output, "demos", "new-demo"))).sort(), ["index.html", "sample.mp3"]);
-  assert.deepEqual((await readdir(join(f.output, "cost-lab"))).sort(), ["app.mjs", "calculator.mjs", "favicon.svg", "index.html", "prices.json", "styles.css"]);
+  assert.deepEqual((await readdir(join(f.output, "cost-lab"))).sort(), ["app.mjs", "calculator.mjs", "favicon.svg", "index.html", "prices", "prices.json", "styles.css"]);
+  assert.deepEqual((await readdir(join(f.output, "cost-lab", "prices"))).sort(), ["index.json", "westeurope.json"]);
   for (const path of ["index.html", "cost-lab/index.html"]) {
     const html = await readFile(join(f.output, path), "utf8");
     assert.ok(html.includes(`/commit/${sha}`));

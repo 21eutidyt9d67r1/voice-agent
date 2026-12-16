@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { DEFAULTS, MODELS, PROMPTS, GPT_LIVE_METER, supportsScenario, getRates, calculate, meterRate } from "./calculator.mjs";
+import { buildSnapshot } from "./refresh_prices.mjs";
 
 const snapshot = JSON.parse((await readFile(new URL("./prices.json", import.meta.url), "utf8")).replace(/^\uFEFF/, ""));
 const model = id => MODELS.find(m => m.id === id);
@@ -361,4 +362,55 @@ test("all five prompt sizes grow monotonically for every priced model", () => {
       for (let i = 1; i < costs.length; i++) assert.ok(costs[i] >= costs[i - 1]);
     }
   }
+});
+
+test("every regional snapshot prices supported scenarios from its own region or marks the rate unknown", async () => {
+  const { regions } = JSON.parse(await readFile(new URL("./prices/index.json", import.meta.url), "utf8"));
+  assert.ok(regions.length > 20);
+  for (const { id } of regions) {
+    const regional = JSON.parse(await readFile(new URL(`./prices/${id}.json`, import.meta.url), "utf8"));
+    assert.equal(regional.region, id);
+    assert.equal(regional.voiceLiveRegion, id === "southindia" ? "centralindia" : id);
+    assert.deepEqual([...regional.meters.map(m => m.meterName), ...regional.unpublished].sort(),
+      snapshot.meters.map(m => m.meterName).sort(), id);
+    for (const m of MODELS) for (const hosting of ["managed", "byom"]) {
+      for (const pipeline of ["native", "hybrid", "cascade", "live"]) {
+        if (!supportsScenario(m, hosting, pipeline)) continue;
+        const { rates, sources } = getRates(regional, m, hosting, pipeline);
+        for (const [key, source] of Object.entries(sources)) {
+          assert.equal(source.armRegionName, source.productName === "Azure Speech" ? regional.voiceLiveRegion : id, `${id} ${key}`);
+        }
+        for (const [key, rate] of Object.entries(rates)) {
+          if (rate === null && sources[key] === undefined) continue;
+          assert.ok(Number.isFinite(rate), `${id} ${m.id} ${key}`);
+        }
+      }
+    }
+  }
+});
+
+test("unpublished regional meters need a manual rate instead of failing", () => {
+  const regional = { ...snapshot, unpublished: [GPT_LIVE_METER], meters: snapshot.meters.filter(m => m.meterName !== GPT_LIVE_METER) };
+  const { rates } = getRates(regional, model("gpt-6-sol"), "byom", "live");
+  assert.equal(rates.liveMinute, null);
+  assert.ok(calculate(DEFAULTS, "live", rates).missing.includes("liveMinute"));
+  assert.throws(() => getRates({ ...regional, unpublished: [] }, model("gpt-6-sol"), "byom", "live"), /exactly one/);
+});
+
+test("snapshot builder records unpublished meters and rejects duplicates or unit changes", () => {
+  const template = { voiceLiveRegion: "centralindia", meters: [
+    { productName: "Azure Speech", skuName: null, meterName: "VL", armRegionName: "centralindia", unitOfMeasure: "1K" },
+    { productName: "Azure OpenAI", skuName: "m", meterName: "Model", armRegionName: "southindia", processingScope: "Global", unitOfMeasure: "1M" },
+  ] };
+  const item = (meterName, armRegionName, extra = {}) => ({ meterName, armRegionName, type: "Consumption",
+    productName: meterName === "VL" ? "Azure Speech" : "Azure OpenAI", skuName: meterName === "VL" ? "VL sku" : "m",
+    unitOfMeasure: meterName === "VL" ? "1K" : "1M", retailPrice: 1, meterId: meterName, ...extra });
+  const built = buildSnapshot(template, "westeurope", [item("VL", "westeurope")], "2026-12-15");
+  assert.deepEqual(built.unpublished, ["Model"]);
+  assert.equal(built.meters[0].armRegionName, "westeurope");
+  const india = buildSnapshot(template, "southindia", [item("VL", "centralindia"), item("Model", "southindia")], "x");
+  assert.deepEqual(india.meters.map(m => m.armRegionName), ["centralindia", "southindia"]);
+  assert.equal(india.meters[1].processingScope, "Global");
+  assert.throws(() => buildSnapshot(template, "westeurope", [item("VL", "westeurope"), item("VL", "westeurope")], "x"), /2 "VL" meters/);
+  assert.throws(() => buildSnapshot(template, "westeurope", [item("VL", "westeurope", { unitOfMeasure: "1M" })], "x"), /unit 1M differs/);
 });

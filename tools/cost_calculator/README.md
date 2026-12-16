@@ -10,6 +10,15 @@ Voice Live tier or BYO speech meters were found, so managed tiers and BYO STT
 also use the approved, explicitly labeled **Central India references**.
 No Azure credentials, packages, build step, or live model calls are needed.
 
+**Regions:** choose any commercial region that publishes Voice Live meters
+(South India stays the default). Other regions use their own Voice Live, BYO
+speech, Azure HD, and Global model meters; only South India borrows Central
+India's Voice Live meters. A meter that a region does not publish shows as
+**Needs rate**. In the 2026-12-15 snapshot, published USD list prices are the
+same in every region except `Voice Live API Std - LLM Text Cached Tokens` in
+Switzerland North ($0.00033 instead of $0.0001 per 1K), so totals rarely change
+by region.
+
 ## Run
 
 With Node.js 20 or later, from the repository root:
@@ -39,8 +48,8 @@ chart. CSV export retains both per-call and per-minute amounts.
 
 ## Deploy
 
-This is a static page: calculations run in the browser and `prices.json` is
-bundled with the page. The Node server is for local preview only.
+This is a static page: calculations run in the browser and the `prices/`
+snapshots are bundled with the page. The Node server is for local preview only.
 
 The [Pages workflow](../../.github/workflows/cost-calculator-pages.yml)
 checks calculator and demo-site changes in pull requests and publishes the site when those
@@ -49,7 +58,7 @@ Actions tab. Pull requests and other branches cannot deploy.
 
 The repository must have **Settings > Pages > Source > GitHub Actions**
 enabled. The deployment publishes exactly `index.html`, `styles.css`,
-`app.mjs`, `calculator.mjs`, `prices.json`, and the voice-wave `favicon.svg`
+`app.mjs`, `calculator.mjs`, `prices.json`, `prices/*.json`, and the voice-wave `favicon.svg`
 under `cost-lab/`, excluding
 the local server, tests, documentation, and all other repository files.
 No dependency installation or build command is needed. All asset URLs are
@@ -74,7 +83,13 @@ and redeploying.
 
 ## Price basis
 
-`prices.json` is a **2026-10-22 snapshot**, not a live price feed, from the
+The app loads `prices/<region>.json`. `node refresh_prices.mjs` rebuilds those
+files and `prices/index.json` from the Retail Prices API: it reads every meter
+listed in `prices.json` by exact product, SKU, and meter name, records meters a
+region does not publish, and stops on duplicates or unit changes. Review the
+diff before committing.
+
+`prices.json` is the meter template and a **2026-10-22 snapshot**, not a live price feed, from the
 [Azure Retail Prices API](https://prices.azure.com/api/retail/prices).
 It records original billing units, exact USD prices, meter IDs, filters, and
 effective dates where returned. Rates per 1K are multiplied by 1,000 for the

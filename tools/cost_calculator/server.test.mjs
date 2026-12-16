@@ -72,7 +72,10 @@ test("the calculator process rejects malformed targets and keeps serving assets"
     assert.equal(head.status, 200, file);
     assert.equal(head.body, "");
   }
-  for (const path of ["/missing%20file", "/%69ndex.html", "/server.mjs"]) {
+  for (const file of ["prices/index.json", "prices/westeurope.json"]) {
+    assert.equal((await request(port, `/${file}`)).status, 200, file);
+  }
+  for (const path of ["/missing%20file", "/%69ndex.html", "/server.mjs", "/prices/%2e%2e%2fserver.mjs", "/prices/notes.txt"]) {
     assert.equal((await request(port, path)).status, 404, path);
   }
   assert.equal((await request(port, "/", "POST")).status, 404);

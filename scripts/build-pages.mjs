@@ -62,6 +62,10 @@ export async function buildPages(sourceRoot, outputDir, build = {}) {
   for (const file of siteFiles) await copyAsset(join(source, file), join(destination, file));
   const calculator = resolve(sourceRoot, "tools", "cost_calculator");
   for (const file of calculatorFiles) await copyAsset(join(calculator, file), join(destination, "cost-lab", file));
+  for (const entry of await readdir(join(calculator, "prices"), { withFileTypes: true })) {
+    if (!entry.isFile() || !/^[a-z0-9]+\.json$/.test(entry.name)) throw new Error(`Unexpected price snapshot: ${entry.name}`);
+    await copyAsset(join(calculator, "prices", entry.name), join(destination, "cost-lab", "prices", entry.name));
+  }
   await copyAsset(join(calculator, "favicon.svg"), join(destination, "favicon.svg"));
   const routes = new Set(catalog.filter(demo => demo.status === "ready").map(demo => demo.href.slice(2)));
   for (const route of routes) {

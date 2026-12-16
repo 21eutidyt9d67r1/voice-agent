@@ -17,6 +17,12 @@ const pipelines = {
 };
 const overrides = new Map();
 let snapshot;
+const rg = () => snapshot.regionName;
+const vl = () => snapshot.voiceLiveRegionName;
+const isBorrowed = () => snapshot.voiceLiveRegion !== snapshot.region;
+const borrowed = text => isBorrowed() ? text : "";
+const livePrice = rate => rate == null ? "not published here; enter a manual rate" :
+  `$${(rate * 60).toFixed(2)}/hour = $${rate.toFixed(2)}/minute`;
 let exportedRows = [];
 let selectedKey = "";
 
@@ -95,8 +101,8 @@ function rateEditor(model, pipeline, book) {
     const source = book.sources[key];
     const state = Object.hasOwn(edited, key) ? "User-supplied / edited" :
       book.rates[key] === null ? "Unverified - manual rate required" :
-      source?.armRegionName === "centralindia" ? `${key === "speechOutput" ? "Azure HD" : "Voice Live"} / Central India reference` :
-      source?.processingScope === "Global" ? "Azure OpenAI / South India Global reference" : "Azure retail snapshot / South India";
+      source?.productName === "Azure Speech" ? `${key === "speechOutput" ? "Azure HD" : "Voice Live"} / ${vl()} reference` :
+      source?.processingScope === "Global" ? `Azure OpenAI / ${rg()} Global reference` : `Azure retail snapshot / ${rg()}`;
     label.append(input, element("small", state, "rate-status"));
     return label;
   }));
@@ -106,12 +112,12 @@ function rateEditor(model, pipeline, book) {
   }));
   const hosting = effectiveHosting(pipeline);
   $("price-note").textContent = hosting === "managed" ?
-    "Managed models with a published tier use Central India Voice Live tier references because no South India tier meters were found. Azure HD also uses Central India standard-speech output. All token fields below are USD per 1M." :
-    "BYOM uses Azure OpenAI South India Global model prices plus Central India BYO speech input/output references; no South India Voice Live BYO meters were found. Azure HD remains Central India as requested. GPT-6 is explicitly GPT-6 Sol, short-context Standard pricing. Global processing does not guarantee India-only inference or deployment availability. All token fields below are USD per 1M.";
+    `Managed models with a published tier use ${vl()} Voice Live tier references${borrowed(` because no ${rg()} tier meters were found`)}. Azure HD also uses ${vl()} standard-speech output. All token fields below are USD per 1M.` :
+    `BYOM uses Azure OpenAI ${rg()} Global model prices plus ${vl()} BYO speech input/output references${borrowed(`; no ${rg()} Voice Live BYO meters were found`)}. Azure HD uses ${vl()}. GPT-6 is explicitly GPT-6 Sol, short-context Standard pricing. Global processing does not guarantee in-region inference or deployment availability. All token fields below are USD per 1M.`;
   if (book.usesGlobalReference) {
-    $("price-note").textContent = "No published managed Voice Live tier was found for this model. This is an AOAI Global model-price reference plus Central India BYO speech, not a confirmed managed Voice Live tariff or availability claim. Published model rates use South India Global meters; missing inference prices remain manual. All token fields below are USD per 1M.";
+    $("price-note").textContent = `No published managed Voice Live tier was found for this model. This is an AOAI Global model-price reference plus ${vl()} BYO speech, not a confirmed managed Voice Live tariff or availability claim. Published model rates use ${rg()} Global meters; missing inference prices remain manual. All token fields below are USD per 1M.`;
   }
-  if (pipeline === "live") $("price-note").textContent += " GPT Live uses Azure OpenAI's South India Global voice rate: $3/hour = $0.05/minute in this snapshot. Backend model usage is charged separately. GPT Live generates its own audio, so no Azure HD charge is added.";
+  if (pipeline === "live") $("price-note").textContent += ` GPT Live uses Azure OpenAI's ${rg()} Global voice rate: ${livePrice(book.rates.liveMinute)} in this snapshot. Backend model usage is charged separately. GPT Live generates its own audio, so no Azure HD charge is added.`;
   if (Object.hasOwn(book.rates, "textCacheWrite")) $("price-note").textContent += " GPT-5.6 and later bill prompt-cache writes separately: fresh and cache-miss text input uses the cache-write rate. Set the cache hit to 0% to model prompt caching disabled (regular input rate).";
   if (model.oss && (hosting === "byom" || book.usesGlobalReference)) $("price-note").textContent += " No OSS cached-input meter was found; reused text is conservatively charged at full input price.";
   if (model.managedPipeline) {
@@ -136,12 +142,12 @@ function renderOverview(a, model, pipeline, result, book) {
     `List estimate needs: ${result.missing.map(key => labels[key]).join(", ")}. Enter missing values in the price book below.` :
     `${result.inputAudio.toLocaleString("en-US")} fresh caller audio tokens / ${result.outputAudio.toLocaleString("en-US")} generated speech tokens / ${a.turns} user + ${a.turns} agent turns. Audio usage includes ${a.silencePercent}% silence reduction; text and session minutes are unchanged.`;
   $("model-note").textContent = pipeline === "live" ?
-    "Backend model + GPT Live voice use Azure OpenAI South India Global references ($0.05/minute for voice). Availability must be confirmed." :
+    `Backend model + GPT Live voice use Azure OpenAI ${rg()} Global references (${livePrice(book.rates.liveMinute)} for voice). Availability must be confirmed.` :
     book.usesGlobalReference ?
-    "Managed tariff unavailable: showing an AOAI Global model-price + Central India BYO speech reference instead. This does not establish managed model support." :
-    `Economic scenario only. ${$("hosting").value === "managed" ? `Central India managed-tier reference: ${model.tier || "unverified"}.` : "Model rates: South India Global. STT: Central India BYO reference."} Azure HD: Central India. Confirm model and transport availability.`;
+    `Managed tariff unavailable: showing an AOAI Global model-price + ${vl()} BYO speech reference instead. This does not establish managed model support.` :
+    `Economic scenario only. ${$("hosting").value === "managed" ? `${vl()} managed-tier reference: ${model.tier || "unverified"}.` : `Model rates: ${rg()} Global. STT: ${vl()} BYO reference.`} Azure HD: ${vl()}. Confirm model and transport availability.`;
   if (model.managedPipeline) {
-    $("model-note").textContent = `${model.tierAssumption ? "User-specified Lite-tier reference, not a verified published Azure Realtime Fast tariff." : "Central India Voice Live Pro tier reference."} Native audio input/output billing; no separate STT/HD charge. Confirm regional availability and actual audio token rates.`;
+    $("model-note").textContent = `${model.tierAssumption ? "User-specified Lite-tier reference, not a verified published Azure Realtime Fast tariff." : `${vl()} Voice Live Pro tier reference.`} Native audio input/output billing; no separate STT/HD charge. Confirm regional availability and actual audio token rates.`;
   }
 }
 
@@ -189,7 +195,7 @@ function renderComparison(a) {
     const liveMeter = pipeline === "live" ? snapshot.meters.find(m => m.meterName === GPT_LIVE_METER) : null;
     const row = element("tr");
     const title = element("td", model.name);
-    title.append(element("small", `${pipelines[pipeline]} / ${model.tierAssumption ? "USER-SPECIFIED LITE TIER REFERENCE" : usesGlobalReference ? "AOAI GLOBAL REFERENCE (managed tariff unavailable)" : effectiveHosting(pipeline).toUpperCase()}${modelMeter?.armRegionName === "southindia" ? " / model: South India Global reference" : ""}${liveMeter ? " / voice: South India Global reference" : ""}`));
+    title.append(element("small", `${pipelines[pipeline]} / ${model.tierAssumption ? "USER-SPECIFIED LITE TIER REFERENCE" : usesGlobalReference ? "AOAI GLOBAL REFERENCE (managed tariff unavailable)" : effectiveHosting(pipeline).toUpperCase()}${modelMeter?.armRegionName === snapshot.region ? ` / model: ${rg()} Global reference` : ""}${liveMeter ? ` / voice: ${rg()} Global reference` : ""}`));
     row.append(title);
     for (const prompt of PROMPTS) {
       const result = calculate({ ...a, prompt }, pipeline, rates);
@@ -273,6 +279,14 @@ $("pipeline").addEventListener("change", () => {
   update(true);
 });
 $("model").addEventListener("change", () => update(true));
+$("region").addEventListener("change", async () => {
+  try {
+    await loadRegion($("region").value);
+    update(true);
+  } catch (error) {
+    showError(error);
+  }
+});
 $("metric").addEventListener("change", () => update());
 $("rates").addEventListener("input", event => {
   const input = event.target;
@@ -303,21 +317,47 @@ $("export").addEventListener("click", () => {
   const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
   const link = element("a");
   link.href = url;
-  link.download = "voice-agent-costs-southindia.csv";
+  link.download = `voice-agent-costs-${snapshot.region}.csv`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 
+async function loadRegion(region) {
+  const response = await fetch(`./prices/${region}.json`);
+  if (!response.ok) throw new Error(`Price snapshot could not be loaded (HTTP ${response.status}).`);
+  const data = await response.json();
+  if ($("region").value !== region) return;
+  if (data.region !== region || data.currency !== "USD" || !Array.isArray(data.meters)) {
+    throw new Error(`Price snapshot must contain ${region} USD reference prices.`);
+  }
+  snapshot = data;
+  overrides.clear();
+  $("region-banner").firstChild.textContent = `${rg().toUpperCase()} `;
+  $("snapshot-date").textContent = `Price snapshot / ${snapshot.retrievedAt}`;
+  $("region-note").textContent = isBorrowed() ? `HD voice & missing Voice Live meters: ${vl()} references` :
+    `Voice Live & HD voice: ${vl()}`;
+  for (const node of document.querySelectorAll(".rg")) node.textContent = rg();
+  for (const node of document.querySelectorAll(".vl")) node.textContent = vl();
+  $("borrowed-note").hidden = !isBorrowed();
+  $("regional-note").hidden = isBorrowed();
+  if (snapshot.unpublished.length) {
+    $("snapshot-date").textContent += ` / ${snapshot.unpublished.length} meters not published here`;
+  }
+}
+
 fillDefaults();
 populateModels();
 try {
-  const response = await fetch("./prices.json");
-  if (!response.ok) throw new Error(`Price snapshot could not be loaded (HTTP ${response.status}).`);
-  snapshot = await response.json();
-  if (snapshot.region !== "southindia" || snapshot.currency !== "USD" || !Array.isArray(snapshot.meters)) {
-    throw new Error("Price snapshot must contain South India USD reference prices.");
-  }
-  $("snapshot-date").textContent = `Price snapshot / ${snapshot.retrievedAt}`;
+  const response = await fetch("./prices/index.json");
+  if (!response.ok) throw new Error(`Price index could not be loaded (HTTP ${response.status}).`);
+  const { regions } = await response.json();
+  $("region").replaceChildren(...regions.map(r => {
+    const option = element("option", r.name);
+    option.value = r.id;
+    return option;
+  }));
+  $("region").value = "southindia";
+  await loadRegion("southindia");
   update(true);
 } catch (error) {
   showError(new Error(`Calculator could not start: ${error.message} Serve this directory over HTTP, not file://.`));
