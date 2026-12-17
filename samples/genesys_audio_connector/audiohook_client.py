@@ -406,27 +406,38 @@ async def run_audiohook_call(
     unpaused_event.set()
     send_lock = asyncio.Lock()
 
-    async def wait_for_event(target: asyncio.Event, reader_task: asyncio.Task[None], timeout: float) -> None:
-        waiter = asyncio.create_task(target.wait())
+    async def wait_any(
+        events_to_watch: tuple[asyncio.Event, ...],
+        reader_task: asyncio.Task[None],
+        timeout: float | None = None,
+    ) -> bool:
+        if any(event.is_set() for event in events_to_watch) or reader_task.done():
+            return True
+        waiters = [asyncio.create_task(event.wait()) for event in events_to_watch]
         try:
             done, _ = await asyncio.wait(
-                {waiter, reader_task},
+                {*waiters, reader_task},
                 timeout=timeout,
                 return_when=asyncio.FIRST_COMPLETED,
             )
-            if not done:
-                raise TimeoutError()
-            if reader_task in done:
-                reader_task.result()
-                if not target.is_set():
-                    raise RuntimeError("Genesys AudioHook WebSocket closed before expected protocol message.")
+            return bool(done)
         finally:
-            if not waiter.done():
-                waiter.cancel()
-                try:
-                    await waiter
-                except asyncio.CancelledError:
-                    pass
+            for waiter in waiters:
+                if not waiter.done():
+                    waiter.cancel()
+                    try:
+                        await waiter
+                    except asyncio.CancelledError:
+                        pass
+
+    async def wait_for_event(target: asyncio.Event, reader_task: asyncio.Task[None], timeout: float) -> None:
+        completed = await wait_any((target,), reader_task, timeout=timeout)
+        if not completed:
+            raise asyncio.TimeoutError()
+        if reader_task.done():
+            reader_task.result()
+            if not target.is_set():
+                raise RuntimeError("Genesys AudioHook WebSocket closed before expected protocol message.")
 
     async def send_control(ws: Any, msg_type: str, parameters: dict[str, Any]) -> int:
         nonlocal client_seq
@@ -528,29 +539,37 @@ async def run_audiohook_call(
                 closed_event.set()
                 return
 
-    async def send_pcmu_frames(ws: Any, payload: bytes) -> None:
+    async def send_pcmu_frames(ws: Any, payload: bytes, reader_task: asyncio.Task[None]) -> None:
         nonlocal samples_sent, caller_frames_sent, caller_bytes_sent
         offset = 0
         while offset < len(payload) and not disconnect_event.is_set() and not closed_event.is_set():
-            if paused:
-                await unpaused_event.wait()
+            if reader_task.done():
+                reader_task.result()
+                return
+            while paused:
+                await wait_any((unpaused_event, disconnect_event, closed_event), reader_task)
+                if reader_task.done():
+                    reader_task.result()
+                    return
                 if disconnect_event.is_set() or closed_event.is_set():
                     return
             chunk = payload[offset : offset + FRAME_BYTES]
             if len(chunk) < FRAME_BYTES:
                 chunk = chunk + (PCMU_SILENCE * (FRAME_BYTES - len(chunk)))
             async with send_lock:
+                if paused or disconnect_event.is_set() or closed_event.is_set():
+                    continue
                 await ws.send_bytes(chunk)
                 samples_sent += len(chunk)
                 caller_frames_sent += 1
                 caller_bytes_sent += len(chunk)
             offset += FRAME_BYTES
             if frame_interval > 0:
-                try:
-                    await asyncio.wait_for(disconnect_event.wait(), timeout=frame_interval)
+                stopped = await wait_any((disconnect_event, closed_event), reader_task, timeout=frame_interval)
+                if stopped:
+                    if reader_task.done():
+                        reader_task.result()
                     return
-                except TimeoutError:
-                    pass
 
     headers = call_identity.handshake_headers(clean_key)
     client_timeout = aiohttp.ClientTimeout(total=None, connect=connect_timeout, sock_connect=connect_timeout)
@@ -573,7 +592,7 @@ async def run_audiohook_call(
             )
         except aiohttp.WSServerHandshakeError as exc:
             raise RuntimeError(_describe_handshake_error(exc.status)) from None
-        except (aiohttp.ClientError, TimeoutError, OSError):
+        except (aiohttp.ClientError, asyncio.TimeoutError, TimeoutError, OSError):
             raise RuntimeError(
                 "Genesys AudioHook WebSocket connection did not complete. "
                 "Check the endpoint host, network connectivity, and TLS access."
@@ -600,7 +619,7 @@ async def run_audiohook_call(
 
             # 3. Stream caller audio (if provided) and keep continuous PCMU silence flowing so server VAD triggers.
             if caller_pcmu and not disconnect_event.is_set() and not closed_event.is_set():
-                await send_pcmu_frames(ws, caller_pcmu)
+                await send_pcmu_frames(ws, caller_pcmu, reader_task)
 
             if listen_seconds > 0 and not disconnect_event.is_set() and not closed_event.is_set():
                 listen_deadline = time.monotonic() + listen_seconds
@@ -612,6 +631,7 @@ async def run_audiohook_call(
                 ):
                     if reader_task.done():
                         reader_task.result()
+                        break
                     if (
                         agent_non_silent_ms >= 200
                         and last_agent_speech_at is not None
@@ -620,26 +640,30 @@ async def run_audiohook_call(
                         break
                     if not paused:
                         async with send_lock:
-                            await ws.send_bytes(silence_frame)
-                            samples_sent += len(silence_frame)
-                            caller_frames_sent += 1
-                            caller_bytes_sent += len(silence_frame)
+                            if not paused and not disconnect_event.is_set() and not closed_event.is_set():
+                                await ws.send_bytes(silence_frame)
+                                samples_sent += len(silence_frame)
+                                caller_frames_sent += 1
+                                caller_bytes_sent += len(silence_frame)
                     step = min(frame_interval, max(0.01, listen_deadline - time.monotonic()))
                     if step > 0:
-                        try:
-                            await asyncio.wait_for(disconnect_event.wait(), timeout=step)
+                        stopped = await wait_any((disconnect_event, closed_event), reader_task, timeout=step)
+                        if stopped:
+                            if reader_task.done():
+                                reader_task.result()
                             break
-                        except TimeoutError:
-                            pass
 
             # 4. Graceful AudioHook close -> closed
             if not closed_event.is_set():
+                if reader_task.done():
+                    reader_task.result()
+                    raise RuntimeError("Genesys AudioHook WebSocket closed before expected protocol message.")
                 close_seq = await send_control(ws, "close", {"reason": "end"})
                 await wait_for_event(closed_event, reader_task, close_timeout)
 
             if reader_task is not None:
                 await asyncio.wait_for(reader_task, timeout=close_timeout)
-        except TimeoutError as exc:
+        except (asyncio.TimeoutError, TimeoutError) as exc:
             if reader_task is not None and reader_task.done() and not reader_task.cancelled():
                 reader_task.result()
             raise RuntimeError("Timed out waiting for a Genesys AudioHook protocol response.") from exc

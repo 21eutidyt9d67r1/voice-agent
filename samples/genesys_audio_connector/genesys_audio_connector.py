@@ -436,7 +436,7 @@ def parser() -> argparse.ArgumentParser:
             command.add_argument(
                 "--no-audio",
                 action="store_true",
-                help="Skip caller WAV audio and run AudioHook handshake, ping/pong, and clean close only",
+                help="Skip caller audio and trailing silence; run AudioHook handshake, ping/pong, and clean close only",
             )
             command.add_argument(
                 "--listen-seconds",
@@ -475,10 +475,11 @@ def main(argv: list[str] | None = None) -> None:
     if args.command == "connect":
         endpoint = project_endpoint(args.project_endpoint)
         uri = connection_uri(endpoint, args.agent_name)
-        if args.listen_seconds < 0 or args.listen_seconds > 60:
+        if not (0 <= args.listen_seconds <= 60):
             raise ValueError("--listen-seconds must be between 0 and 60.")
         identity = AudioHookIdentity.create(organization_id=args.organization_id)
         caller_pcmu, audio_source = _resolve_caller_pcmu(args)
+        effective_listen_seconds = 0.0 if args.no_audio else args.listen_seconds
         if args.dry_run:
             print(
                 json.dumps(
@@ -489,7 +490,7 @@ def main(argv: list[str] | None = None) -> None:
                         "open_message": identity.open_message(language=args.language),
                         "caller_audio_source": audio_source,
                         "caller_pcmu_bytes": len(caller_pcmu),
-                        "listen_seconds": args.listen_seconds,
+                        "listen_seconds": effective_listen_seconds,
                     },
                     indent=2,
                     ensure_ascii=False,
@@ -505,7 +506,7 @@ def main(argv: list[str] | None = None) -> None:
                 identity=identity,
                 caller_pcmu=caller_pcmu,
                 language=args.language,
-                listen_seconds=args.listen_seconds,
+                listen_seconds=effective_listen_seconds,
                 save_audio_wav=save_path,
             )
         )

@@ -155,6 +155,9 @@ class SampleTests(unittest.TestCase):
                 self.assertEqual(preview["connection_uri"], sample.connection_uri(ENDPOINT, "demo"))
                 self.assertEqual(preview["headers"]["X-API-KEY"], "<redacted>")
                 self.assertEqual(preview["open_message"]["type"], "open")
+                self.assertIsNone(preview["caller_audio_source"])
+                self.assertEqual(preview["caller_pcmu_bytes"], 0)
+                self.assertEqual(preview["listen_seconds"], 0.0)
             with redirect_stdout(io.StringIO()) as output:
                 sample.main(["endpoint", "--agent-name", "demo", "--project-endpoint", ENDPOINT])
                 self.assertEqual(json.loads(output.getvalue())["connection_uri"], sample.connection_uri(ENDPOINT, "demo"))
@@ -481,6 +484,276 @@ class SampleTests(unittest.TestCase):
                     )
                 self.assertNotIn("wrong-secret-key", str(caught.exception))
                 self.assertNotIn("private unauthorized detail", str(caught.exception))
+
+        asyncio.run(scenario())
+
+    def test_connect_no_audio_uses_zero_listen_seconds_and_sends_no_media(self):
+        import aiohttp
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        with patch.dict(sample.os.environ, {"FOUNDRY_API_KEY": "secret-key-123"}, clear=True), patch.object(
+            sample,
+            "run_audiohook_call",
+            return_value={
+                "websocket_connected": True,
+                "media": {"caller_frames_sent": 0, "caller_bytes_sent": 0},
+            },
+        ) as mock_call, redirect_stdout(io.StringIO()) as output:
+            sample.main(
+                [
+                    "connect",
+                    "--project-endpoint",
+                    ENDPOINT,
+                    "--agent-name",
+                    "demo",
+                    "--no-audio",
+                    "--skip-trace",
+                ]
+            )
+        self.assertEqual(mock_call.call_args.kwargs["caller_pcmu"], b"")
+        self.assertEqual(mock_call.call_args.kwargs["listen_seconds"], 0.0)
+        rendered = json.loads(output.getvalue())
+        self.assertIsNone(rendered["caller_audio_source"])
+
+        async def loopback_no_audio():
+            observed = {"binary_bytes": 0, "types": []}
+
+            async def ws_handler(request):
+                ws = web.WebSocketResponse()
+                await ws.prepare(request)
+                server_seq = 0
+                session_id = request.headers["Audiohook-Session-Id"]
+                async for msg in ws:
+                    if msg.type == aiohttp.WSMsgType.BINARY:
+                        observed["binary_bytes"] += len(msg.data)
+                    elif msg.type == aiohttp.WSMsgType.TEXT:
+                        data = json.loads(msg.data)
+                        kind = data["type"]
+                        observed["types"].append(kind)
+                        server_seq += 1
+                        if kind == "open":
+                            await ws.send_json(
+                                {
+                                    "version": "2",
+                                    "type": "opened",
+                                    "seq": server_seq,
+                                    "clientseq": data["seq"],
+                                    "id": session_id,
+                                    "parameters": {"startPaused": False, "media": [audiohook_client.MEDIA_OFFER]},
+                                }
+                            )
+                        elif kind == "ping":
+                            await ws.send_json(
+                                {
+                                    "version": "2",
+                                    "type": "pong",
+                                    "seq": server_seq,
+                                    "clientseq": data["seq"],
+                                    "id": session_id,
+                                    "parameters": {},
+                                }
+                            )
+                        elif kind == "close":
+                            await ws.send_json(
+                                {
+                                    "version": "2",
+                                    "type": "closed",
+                                    "seq": server_seq,
+                                    "clientseq": data["seq"],
+                                    "id": session_id,
+                                    "parameters": {},
+                                }
+                            )
+                            await ws.close()
+                            break
+                return ws
+
+            app = web.Application()
+            route_path = "/api/genesys/projects/support/agents/demo/endpoint/protocols/voice/telephony/genesys-audiohook"
+            app.router.add_get(route_path, ws_handler)
+            async with TestServer(app) as server:
+                ws_url = str(server.make_url(route_path)).replace("http://", "ws://")
+                result = await audiohook_client.run_audiohook_call(
+                    ws_url,
+                    "secret-key-123",
+                    caller_pcmu=b"",
+                    listen_seconds=0.0,
+                    allow_insecure_ws=True,
+                )
+                self.assertEqual(observed["binary_bytes"], 0)
+                self.assertEqual(observed["types"], ["open", "ping", "close"])
+                self.assertEqual(result["media"]["caller_frames_sent"], 0)
+                self.assertEqual(result["media"]["caller_bytes_sent"], 0)
+                self.assertTrue(result["protocol"]["closed"])
+
+        asyncio.run(loopback_no_audio())
+
+    def test_paused_audio_unblocks_on_disconnect_and_unexpected_close(self):
+        import aiohttp
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        async def run_case(mode: str):
+            observed = {"types": [], "binary_bytes": 0}
+
+            async def ws_handler(request):
+                ws = web.WebSocketResponse()
+                await ws.prepare(request)
+                server_seq = 0
+                session_id = request.headers["Audiohook-Session-Id"]
+                async for msg in ws:
+                    if msg.type == aiohttp.WSMsgType.BINARY:
+                        observed["binary_bytes"] += len(msg.data)
+                        continue
+                    if msg.type != aiohttp.WSMsgType.TEXT:
+                        continue
+                    data = json.loads(msg.data)
+                    kind = data["type"]
+                    observed["types"].append(kind)
+                    if kind == "open":
+                        server_seq += 1
+                        await ws.send_json(
+                            {
+                                "version": "2",
+                                "type": "opened",
+                                "seq": server_seq,
+                                "clientseq": data["seq"],
+                                "id": session_id,
+                                "parameters": {"startPaused": True, "media": [audiohook_client.MEDIA_OFFER]},
+                            }
+                        )
+                    elif kind == "ping":
+                        server_seq += 1
+                        await ws.send_json(
+                            {
+                                "version": "2",
+                                "type": "pong",
+                                "seq": server_seq,
+                                "clientseq": data["seq"],
+                                "id": session_id,
+                                "parameters": {},
+                            }
+                        )
+                        if mode == "disconnect":
+                            await asyncio.sleep(0.05)
+                            server_seq += 1
+                            await ws.send_json(
+                                {
+                                    "version": "2",
+                                    "type": "disconnect",
+                                    "seq": server_seq,
+                                    "clientseq": data["seq"],
+                                    "id": session_id,
+                                    "parameters": {"reason": "completed"},
+                                }
+                            )
+                        elif mode == "drop":
+                            await asyncio.sleep(0.05)
+                            await ws.close()
+                            break
+                        elif mode == "resume":
+                            await asyncio.sleep(0.05)
+                            server_seq += 1
+                            await ws.send_json(
+                                {
+                                    "version": "2",
+                                    "type": "resume",
+                                    "seq": server_seq,
+                                    "clientseq": data["seq"],
+                                    "id": session_id,
+                                    "parameters": {},
+                                }
+                            )
+                    elif kind == "close":
+                        server_seq += 1
+                        await ws.send_json(
+                            {
+                                "version": "2",
+                                "type": "closed",
+                                "seq": server_seq,
+                                "clientseq": data["seq"],
+                                "id": session_id,
+                                "parameters": {},
+                            }
+                        )
+                        await ws.close()
+                        break
+                return ws
+
+            app = web.Application()
+            route_path = "/api/genesys/projects/support/agents/demo/endpoint/protocols/voice/telephony/genesys-audiohook"
+            app.router.add_get(route_path, ws_handler)
+            async with TestServer(app) as server:
+                ws_url = str(server.make_url(route_path)).replace("http://", "ws://")
+                coro = audiohook_client.run_audiohook_call(
+                    ws_url,
+                    "secret-key-123",
+                    caller_pcmu=b"\xff" * 1600,
+                    listen_seconds=0.0,
+                    frame_interval=0.01,
+                    allow_insecure_ws=True,
+                )
+                return await asyncio.wait_for(coro, timeout=3.0), observed
+
+        result, observed = asyncio.run(run_case("disconnect"))
+        self.assertEqual(result["protocol"]["server_disconnect_reason"], "completed")
+        self.assertTrue(result["protocol"]["closed"])
+        self.assertEqual(observed["types"], ["open", "ping", "close"])
+        self.assertEqual(observed["binary_bytes"], 0)
+
+        with self.assertRaisesRegex(RuntimeError, "closed before expected protocol message"):
+            asyncio.run(run_case("drop"))
+
+        resumed_result, resumed_observed = asyncio.run(run_case("resume"))
+        self.assertTrue(resumed_result["protocol"]["closed"])
+        self.assertEqual(resumed_observed["types"], ["open", "ping", "resumed", "close"])
+        self.assertEqual(resumed_observed["binary_bytes"], 1600)
+
+    def test_distinct_asyncio_timeout_error_is_handled_for_python_310(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        class Py310AsyncTimeoutError(Exception):
+            pass
+
+        async def scenario():
+            async def ws_handler(request):
+                ws = web.WebSocketResponse()
+                await ws.prepare(request)
+                async for _ in ws:
+                    await asyncio.sleep(1.0)
+                return ws
+
+            app = web.Application()
+            route_path = "/api/genesys/projects/support/agents/demo/endpoint/protocols/voice/telephony/genesys-audiohook"
+            app.router.add_get(route_path, ws_handler)
+            async with TestServer(app) as server:
+                ws_url = str(server.make_url(route_path)).replace("http://", "ws://")
+                with patch.object(audiohook_client.asyncio, "TimeoutError", Py310AsyncTimeoutError):
+                    with self.assertRaisesRegex(RuntimeError, "Timed out waiting for a Genesys AudioHook protocol response"):
+                        await audiohook_client.run_audiohook_call(
+                            ws_url,
+                            "secret-key-123",
+                            open_timeout=0.05,
+                            allow_insecure_ws=True,
+                        )
+
+                    real_wait_for = asyncio.wait_for
+
+                    async def fake_wait_for(awaitable, timeout=None):
+                        awaitable.close()
+                        raise Py310AsyncTimeoutError()
+
+                    with patch.object(audiohook_client.asyncio, "wait_for", side_effect=fake_wait_for):
+                        with self.assertRaisesRegex(RuntimeError, "WebSocket connection did not complete"):
+                            await audiohook_client.run_audiohook_call(
+                                ws_url,
+                                "secret-key-123",
+                                connect_timeout=0.05,
+                                allow_insecure_ws=True,
+                            )
+                    self.assertIs(asyncio.wait_for, real_wait_for)
 
         asyncio.run(scenario())
 
