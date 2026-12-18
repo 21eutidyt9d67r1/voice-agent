@@ -152,6 +152,9 @@ def build_foundry_trace_url(
     account_name = (parsed.hostname or "").split(".", 1)[0]
     project_name = unquote(parsed.path.removeprefix("/api/projects/"))
 
+    if project_name.lower() in {"_project", "_default"}:
+        return None
+
     get_token = token_getter or (lambda: access_token(resource=MANAGEMENT_RESOURCE))
     requester = arm_requester or _arm_json_request
     try:
@@ -523,6 +526,8 @@ def main(argv: list[str] | None = None) -> None:
                 result["call_record_error"] = str(error)
             result["foundry_trace_url"] = build_foundry_trace_url(endpoint, args.agent_name)
         print(json.dumps(result, indent=2, ensure_ascii=False))
+        if result["protocol"]["server_disconnect_reason"] in {"unauthorized", "error", "rejected"}:
+            raise SystemExit(1)
         return
     operation = operation_for(args)
     if args.dry_run:

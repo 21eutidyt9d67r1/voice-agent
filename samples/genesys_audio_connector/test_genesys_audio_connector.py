@@ -395,6 +395,10 @@ class SampleTests(unittest.TestCase):
                 async for msg in ws:
                     if msg.type == aiohttp.WSMsgType.BINARY:
                         observed["binary_bytes"] += len(msg.data)
+                        if observed["binary_bytes"] == 3200:
+                            # Only answer after receiving trailing silence.
+                            for offset in range(0, len(agent_pcmu), 80):
+                                await ws.send_bytes(agent_pcmu[offset : offset + 80])
                         continue
                     if msg.type != aiohttp.WSMsgType.TEXT:
                         continue
@@ -427,7 +431,6 @@ class SampleTests(unittest.TestCase):
                             }
                         )
                         await ws.send_bytes(agent_pcmu)
-                        await ws.send_bytes(agent_pcmu)
                     elif kind == "close":
                         server_seq += 1
                         await ws.send_json(
@@ -456,7 +459,7 @@ class SampleTests(unittest.TestCase):
                         "secret-key-123",
                         caller_pcmu=b"\xff" * 1600,
                         listen_seconds=0.3,
-                        settle_seconds=0.05,
+                        settle_seconds=0.0,
                         frame_interval=0.02,
                         save_audio_wav=saved_wav,
                         allow_insecure_ws=True,
@@ -472,9 +475,10 @@ class SampleTests(unittest.TestCase):
                 self.assertIn("Audiohook-Correlation-Id", observed["headers"])
                 self.assertIn("Audiohook-Session-Id", observed["headers"])
                 self.assertEqual(observed["types"], ["open", "ping", "close"])
-                self.assertGreaterEqual(observed["binary_bytes"], 1600)
+                self.assertGreaterEqual(observed["binary_bytes"], 3200)
                 self.assertEqual(result["media"]["agent_bytes_received"], 3200)
-                self.assertGreater(result["media"]["agent_non_silent_ms"], 0)
+                self.assertEqual(result["media"]["agent_non_silent_ms"], 400)
+                self.assertEqual(result["media"]["listen_non_silent_ms"], 200)
 
                 with self.assertRaisesRegex(RuntimeError, "HTTP 401") as caught:
                     await audiohook_client.run_audiohook_call(
@@ -497,6 +501,7 @@ class SampleTests(unittest.TestCase):
             "run_audiohook_call",
             return_value={
                 "websocket_connected": True,
+                "protocol": {"server_disconnect_reason": None},
                 "media": {"caller_frames_sent": 0, "caller_bytes_sent": 0},
             },
         ) as mock_call, redirect_stdout(io.StringIO()) as output:
@@ -691,6 +696,7 @@ class SampleTests(unittest.TestCase):
                     "secret-key-123",
                     caller_pcmu=b"\xff" * 1600,
                     listen_seconds=0.0,
+                    pause_timeout=0.1 if mode == "timeout" else 2.0,
                     frame_interval=0.01,
                     allow_insecure_ws=True,
                 )
@@ -699,16 +705,112 @@ class SampleTests(unittest.TestCase):
         result, observed = asyncio.run(run_case("disconnect"))
         self.assertEqual(result["protocol"]["server_disconnect_reason"], "completed")
         self.assertTrue(result["protocol"]["closed"])
-        self.assertEqual(observed["types"], ["open", "ping", "close"])
+        self.assertEqual(observed["types"], ["open", "paused", "ping", "close"])
         self.assertEqual(observed["binary_bytes"], 0)
+
+        with self.assertRaisesRegex(RuntimeError, "Timed out waiting for AudioHook resume"):
+            asyncio.run(run_case("timeout"))
 
         with self.assertRaisesRegex(RuntimeError, "closed before expected protocol message"):
             asyncio.run(run_case("drop"))
 
         resumed_result, resumed_observed = asyncio.run(run_case("resume"))
         self.assertTrue(resumed_result["protocol"]["closed"])
-        self.assertEqual(resumed_observed["types"], ["open", "ping", "resumed", "close"])
+        self.assertEqual(resumed_observed["types"], ["open", "paused", "ping", "resumed", "close"])
         self.assertEqual(resumed_observed["binary_bytes"], 1600)
+
+    def test_early_disconnect_and_fast_acknowledgements(self):
+        import aiohttp
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        async def scenario(reject_at):
+            received = []
+
+            async def handler(request):
+                ws = web.WebSocketResponse()
+                await ws.prepare(request)
+                async for msg in ws:
+                    data = msg.json()
+                    kind = data["type"]
+                    received.append(kind)
+                    reply = {"open": "opened", "ping": "pong", "close": "closed"}[kind]
+                    params = {"media": [audiohook_client.MEDIA_OFFER]} if kind == "open" else {}
+                    if kind == reject_at:
+                        reply, params = "disconnect", {"reason": "rejected"}
+                    await ws.send_json({
+                        "version": "2", "id": data["id"], "type": reply,
+                        "seq": len(received), "clientseq": data["seq"], "parameters": params,
+                    })
+                return ws
+
+            send = aiohttp.ClientWebSocketResponse.send_str
+
+            async def draining_send(ws, data):
+                await send(ws, data)
+                await asyncio.sleep(0.03)  # Let the reader process the ACK before the write returns.
+
+            app = web.Application()
+            app.router.add_get("/", handler)
+            async with TestServer(app) as server:
+                with patch.object(aiohttp.ClientWebSocketResponse, "send_str", draining_send):
+                    result = await audiohook_client.run_audiohook_call(
+                        str(server.make_url("/")).replace("http:", "ws:"), "test-key",
+                        allow_insecure_ws=True, listen_seconds=0, open_timeout=0.5, ping_timeout=0.5,
+                    )
+            self.assertEqual(received, ["open", "close"] if reject_at == "open" else ["open", "ping", "close"])
+            self.assertTrue(result["protocol"]["closed"])
+            self.assertEqual(result["protocol"]["server_disconnect_reason"], "rejected" if reject_at else None)
+
+        for stage in ("open", "ping", None):
+            asyncio.run(scenario(stage))
+
+    def test_aliases_skip_trace_discovery(self):
+        for alias in ("_default", "_project"):
+            token = Mock()
+            self.assertIsNone(sample.build_foundry_trace_url(ENDPOINT.replace("support", alias), "demo", token_getter=token))
+            token.assert_not_called()
+
+    def test_failed_disconnect_preserves_json_and_trace(self):
+        for reason in ("rejected", "unauthorized", "error"):
+            result = {"protocol": {"server_disconnect_reason": reason, "closed": True}}
+            with (
+                patch.dict(sample.os.environ, {"FOUNDRY_API_KEY": "test-key"}),
+                patch.object(sample, "run_audiohook_call", return_value=result),
+                patch.object(sample, "find_call_record_for_session", return_value={"id": "call"}),
+                patch.object(sample, "build_foundry_trace_url", return_value=None),
+                redirect_stdout(io.StringIO()) as output,
+                self.assertRaises(SystemExit) as error,
+            ):
+                sample.main(["connect", "--project-endpoint", ENDPOINT, "--no-audio"])
+            self.assertEqual(error.exception.code, 1)
+            self.assertEqual(json.loads(output.getvalue())["call_record"]["id"], "call")
+
+    def test_websocket_redirect_never_reaches_target(self):
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+
+        async def scenario():
+            hits = []
+
+            async def target(request):
+                hits.append(request.path)
+                return web.Response()
+
+            async def redirect(request):
+                raise web.HTTPFound(location=str(destination.make_url("/target")))
+
+            app, other = web.Application(), web.Application()
+            app.router.add_get("/", redirect)
+            other.router.add_get("/target", target)
+            async with TestServer(other) as destination, TestServer(app) as origin:
+                with self.assertRaisesRegex(RuntimeError, "Refusing a redirect"):
+                    await audiohook_client.run_audiohook_call(
+                        str(origin.make_url("/")).replace("http:", "ws:"), "test-key", allow_insecure_ws=True
+                    )
+            self.assertEqual(hits, [])
+
+        asyncio.run(scenario())
 
     def test_distinct_asyncio_timeout_error_is_handled_for_python_310(self):
         from aiohttp import web

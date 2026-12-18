@@ -358,6 +358,7 @@ async def run_audiohook_call(
     settle_seconds: float = 2.0,
     connect_timeout: float = 15.0,
     open_timeout: float = 15.0,
+    pause_timeout: float = 30.0,
     ping_timeout: float = 10.0,
     close_timeout: float = 5.0,
     frame_interval: float = FRAME_MS / 1000.0,
@@ -431,7 +432,8 @@ async def run_audiohook_call(
                         pass
 
     async def wait_for_event(target: asyncio.Event, reader_task: asyncio.Task[None], timeout: float) -> None:
-        completed = await wait_any((target,), reader_task, timeout=timeout)
+        watched = (target,) if target is closed_event else (target, disconnect_event)
+        completed = await wait_any(watched, reader_task, timeout=timeout)
         if not completed:
             raise asyncio.TimeoutError()
         if reader_task.done():
@@ -439,10 +441,16 @@ async def run_audiohook_call(
             if not target.is_set():
                 raise RuntimeError("Genesys AudioHook WebSocket closed before expected protocol message.")
 
-    async def send_control(ws: Any, msg_type: str, parameters: dict[str, Any]) -> int:
-        nonlocal client_seq
+    async def send_control(ws: Any, msg_type: str, parameters: dict[str, Any]) -> None:
+        nonlocal client_seq, ping_seq, ping_sent_at, close_seq
         async with send_lock:
             client_seq += 1
+            # A reply can arrive while send_str is draining its write buffer.
+            if msg_type == "ping":
+                ping_seq = client_seq
+                ping_sent_at = time.monotonic()
+            elif msg_type == "close":
+                close_seq = client_seq
             envelope = {
                 "version": "2",
                 "type": msg_type,
@@ -452,21 +460,25 @@ async def run_audiohook_call(
                 "position": format_duration(samples_sent),
                 "parameters": parameters,
             }
-            await ws.send_str(json.dumps(envelope, separators=(",", ":")))
             events.append(_sanitize_event("out", envelope))
-            return client_seq
+            await ws.send_str(json.dumps(envelope, separators=(",", ":")))
 
     async def reader(ws: Any, open_sent_at: float) -> None:
         nonlocal server_seq, last_ack, paused, ready_ms, ping_ms, ping_sent_at
         nonlocal server_disconnect_reason, protocol_closed
         nonlocal agent_frames_received, agent_bytes_received, agent_non_silent_ms, last_agent_speech_at
+        pending_pcm = b""
+        window_bytes = (SAMPLE_RATE // 50) * 2
         async for frame in ws:
             if frame.type == aiohttp.WSMsgType.BINARY:
                 if frame.data:
                     agent_frames_received += 1
                     agent_bytes_received += len(frame.data)
                     pcm_chunk = decode_pcmu(frame.data)
-                    chunk_active_ms = non_silent_duration_ms(pcm_chunk)
+                    analysis = pending_pcm + pcm_chunk
+                    end = len(analysis) - len(analysis) % window_bytes
+                    pending_pcm = analysis[end:]
+                    chunk_active_ms = non_silent_duration_ms(analysis[:end])
                     if chunk_active_ms > 0:
                         agent_non_silent_ms += chunk_active_ms
                         last_agent_speech_at = time.monotonic()
@@ -508,6 +520,7 @@ async def run_audiohook_call(
                 paused = bool(params.get("startPaused", False))
                 if paused:
                     unpaused_event.clear()
+                    await send_control(ws, "paused", {})
                 else:
                     unpaused_event.set()
                 ready_ms = round((time.monotonic() - open_sent_at) * 1000.0, 1)
@@ -547,7 +560,10 @@ async def run_audiohook_call(
                 reader_task.result()
                 return
             while paused:
-                await wait_any((unpaused_event, disconnect_event, closed_event), reader_task)
+                if not await wait_any(
+                    (unpaused_event, disconnect_event, closed_event), reader_task, timeout=pause_timeout
+                ):
+                    raise RuntimeError("Timed out waiting for AudioHook resume while playback was paused.")
                 if reader_task.done():
                     reader_task.result()
                     return
@@ -575,7 +591,14 @@ async def run_audiohook_call(
     client_timeout = aiohttp.ClientTimeout(total=None, connect=connect_timeout, sock_connect=connect_timeout)
     ws_timeout = aiohttp.ClientWSTimeout(ws_receive=None, ws_close=close_timeout)
 
+    # ws_connect follows HTTP redirects by default. Stop before forwarding X-API-KEY.
+    async def reject_redirect(session: Any, context: Any, params: Any) -> None:
+        raise RuntimeError("Refusing a redirect during the AudioHook WebSocket handshake.")
+
+    trace = aiohttp.TraceConfig()
+    trace.on_request_redirect.append(reject_redirect)
     async with aiohttp.ClientSession(
+        trace_configs=[trace],
         timeout=client_timeout,
         cookie_jar=aiohttp.DummyCookieJar(),
     ) as http_session:
@@ -613,14 +636,15 @@ async def run_audiohook_call(
 
             # 2. AudioHook v2 ping -> pong
             if not disconnect_event.is_set() and not closed_event.is_set():
-                ping_sent_at = time.monotonic()
-                ping_seq = await send_control(ws, "ping", {})
+                await send_control(ws, "ping", {})
                 await wait_for_event(pong_event, reader_task, ping_timeout)
 
             # 3. Stream caller audio (if provided) and keep continuous PCMU silence flowing so server VAD triggers.
             if caller_pcmu and not disconnect_event.is_set() and not closed_event.is_set():
                 await send_pcmu_frames(ws, caller_pcmu, reader_task)
 
+            # Greeting audio received during caller playback cannot settle the final turn.
+            speech_before_listen_ms = agent_non_silent_ms
             if listen_seconds > 0 and not disconnect_event.is_set() and not closed_event.is_set():
                 listen_deadline = time.monotonic() + listen_seconds
                 silence_frame = PCMU_SILENCE * FRAME_BYTES
@@ -633,7 +657,7 @@ async def run_audiohook_call(
                         reader_task.result()
                         break
                     if (
-                        agent_non_silent_ms >= 200
+                        agent_non_silent_ms - speech_before_listen_ms >= 200
                         and last_agent_speech_at is not None
                         and (time.monotonic() - last_agent_speech_at) >= settle_seconds
                     ):
@@ -658,7 +682,7 @@ async def run_audiohook_call(
                 if reader_task.done():
                     reader_task.result()
                     raise RuntimeError("Genesys AudioHook WebSocket closed before expected protocol message.")
-                close_seq = await send_control(ws, "close", {"reason": "end"})
+                await send_control(ws, "close", {"reason": "end"})
                 await wait_for_event(closed_event, reader_task, close_timeout)
 
             if reader_task is not None:
@@ -705,6 +729,7 @@ async def run_audiohook_call(
             "agent_bytes_received": agent_bytes_received,
             "agent_duration_ms": round(agent_bytes_received / (SAMPLE_RATE / 1000.0), 1),
             "agent_non_silent_ms": agent_non_silent_ms,
+            "listen_non_silent_ms": agent_non_silent_ms - speech_before_listen_ms,
             "saved_audio_wav": saved_path,
         },
     }
